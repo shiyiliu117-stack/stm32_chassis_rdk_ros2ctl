@@ -1,0 +1,27 @@
+#ifndef __PROBE_LIFT_MOTOR_H__
+#define __PROBE_LIFT_MOTOR_H__
+
+#include "main.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+/**
+ * @brief 升降电机类型定义
+ */
+typedef enum{probe_motor=0, signal_motor}ProbeLiftMotor_TypeDef;
+/**
+ * @brief 升降电机方向定义
+ */
+typedef enum{motor_stop=0, motor_up, motor_down}ProbeLiftMotor_Direction_TypeDef;
+/**
+ * @brief 升降电机控制
+ * @param id 电机编号ProbeLiftMotor_TypeDef
+ * @param direction 方向，0:停止，1:正向，2:反向 ProbeLiftMotor_Direction_TypeDef
+ * @param speed_duty   速度，单位为 PWM 占空比（0~1000）
+ * @return true 控制成功；false 参数无效或 HAL 启停 PWM 失败
+ */
+bool ProbeLiftMotor_Control(ProbeLiftMotor_TypeDef id,
+                            ProbeLiftMotor_Direction_TypeDef direction,
+                            uint16_t speed_duty);
+
+#endif /* __PROBE_LIFT_MOTOR_H__ */

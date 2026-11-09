@@ -1,0 +1,48 @@
+# 编译产物与 CMake / IDE 缓存
+/build/
+/out/
+/dist/
+/mx.scratch/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.o
+*.obj
+*.a
+*.elf
+*.axf
+*.bin
+*.hex
+*.map
+*.d
+*.su
+*.lst
+
+# 本机状态、凭据、代理及编辑器配置
+/data/
+/.aws/
+/.codex/
+/.agents/
+/.agentmemory/
+/.vscode/
+/.settings/
+/.mxproject
+.env
+.env.*
+*.log
+*.db
+*.sqlite*
+
+# Python 缓存和临时文件
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.tmp
+*.swp
+*~
+
+# 仅保留 archive/User 中测试明确依赖的历史源码参考
+*.bak*
+*.orig
+!/archive/User/*.bak_*
+!/archive/User/*.orig
