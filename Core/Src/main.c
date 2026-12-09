@@ -31,6 +31,7 @@
 #include "communication/ros2/ros2control_bridge.h"
 #include "drivers/probe/probe_lift_motor.h"
 #include "app/robot.h"
+#include "app/imu_service.h"
 #include "config/robot_boot_config.h"
 /* USER CODE END Includes */
 
@@ -167,6 +168,8 @@ int main(void)
    * UART1：PA10 RX / PA09 TX，921600。
    * 接收 A5 5A 参数设置帧和 B5 5B ros2_control 二进制帧。
    */
+  /* 先建立IMU软件缓存；IMU接收在其他启动配置完成后再显式开放。 */
+  ImuService_Init();
   Ros2Control_Init();
   RobotResult init_result = Robot_Init(&boot_config);
   if (init_result != ROBOT_OK && init_result != ROBOT_ACCEPTED) {
@@ -179,6 +182,10 @@ int main(void)
     Error_Handler();
   }
   Sbus_Remote_Init();
+  /* 可选反馈：不等待IMU首帧；失败由服务锁存诊断，不阻止底盘启动。 */
+  if (ROBOT_BOOT_IMU_ENABLED != 0U) {
+    (void)ImuService_Start();
+  }
   FaultManager_SetBootStage(FAULT_BOOT_STAGE_RUNNING);
   /* USER CODE END 2 */
 
@@ -197,6 +204,8 @@ int main(void)
      * - 处理底盘使能和人工控制输入。
      */
     Sbus_Remote_Task();
+    /* 从接收缓存解析IMU；无新字节时立即返回，不等待设备。 */
+    (void)ImuService_ProcessRx();
     Robot_Task(HAL_GetTick());
     Ros2Control_Task();
   }

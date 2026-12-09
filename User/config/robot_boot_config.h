@@ -11,26 +11,40 @@
 
 #include "config/vehicle_config.h"
 
-/* 0=四轮 Motor1..4；1=两轮 Motor2/4。与 A5 0x0B 编号一致。 */
+/* 车型与接线配置在烧录前选定。CMake -DROBOT_BUILD_DUCT=ON 对应现用四驱装配。 */
+#ifdef ROBOT_BUILD_DUCT
+#define ROBOT_BOOT_CHASSIS_MODEL VEHICLE_CHASSIS_FOUR_WHEEL
+#define ROBOT_BOOT_MODULES (VEHICLE_MODULES_CORE | \
+    VEHICLE_MODULE_BIT(VEHICLE_MODULE_RS485) | VEHICLE_MODULE_BIT(VEHICLE_MODULE_SCAN) | \
+    VEHICLE_MODULE_BIT(VEHICLE_MODULE_AUX_AXES))
+#else
+/* 默认两驱和两路探头电机。需要在 MAG 加装附件时可按装配修改本位图。 */
 #define ROBOT_BOOT_CHASSIS_MODEL VEHICLE_CHASSIS_TRACKED_2WD
-
-/* 保留当前已装配的两路探头电机。附件组合独立于上面的底盘类型。
- * 例如增加扫查、升降：加入 RS485、SCAN、AUX_AXES 三个位；
- * 增加舵机：加入 SERVO。PULSE 是保留位，当前启用会报告驱动缺失。 */
 #define ROBOT_BOOT_MODULES (VEHICLE_MODULES_CORE | \
     VEHICLE_MODULE_BIT(VEHICLE_MODULE_PROBE))
+#endif
 #define ROBOT_BOOT_REQUIRED_MODULES ROBOT_BOOT_MODULES
 #define ROBOT_BOOT_SCAN_NODE_ID 1U
-/* 当前MD2202适配器固定地址2，其80ms节点间隔也按地址2调度，不可单独改站号。 */
-#define ROBOT_BOOT_LIFT_NODE_ID 2U
+/* USART2 上两台 YDMTMCA 的预配置 Modbus 地址，启用 AUX_AXES 时必须互异。 */
+#define ROBOT_BOOT_YDMT_M1_NODE_ID 2U
+#define ROBOT_BOOT_YDMT_M2_NODE_ID 3U
 /* 1 表示已人工核对装配；新接线尚未确认时改0，初始化将明确拒绝。 */
 #define ROBOT_BOOT_CONFIGURATION_CONFIRMED 1U
 
+/* IMU反馈接收开关：1=启动所选接口，0=只初始化软件服务。常规固件使用UART7。
+ * IMU不加入ROBOT_BOOT_REQUIRED_MODULES；普通运动不依赖它，只有显式定角旋转使用闭环。
+ * 尚未接IMU也允许设1：启动不等数据，所有meta保持未收到；初始化失败仅留诊断。
+ */
+#define ROBOT_BOOT_IMU_ENABLED 1U
+#if ROBOT_BOOT_IMU_ENABLED != 0U && ROBOT_BOOT_IMU_ENABLED != 1U
+#error "ROBOT_BOOT_IMU_ENABLED must be 0 or 1"
+#endif
+
 /* 位置指令的机械行程，以驱动器 pulse 计数表示，绝不是毫米。
- * 原工程未给出经过验证的最大机械行程；MD2202 的1500测试值不能当安全限位。
+ * 每个装配分别测量安全行程，默认保持未标定。
  * 所以默认不开放定位/回零。测量各轴行程、核对方向与限位后，填写MIN/MAX并
  * 将对应TRAVEL_CONFIRMED改1。查询和停止不受此开关影响。
- * HOME_LIMIT_VERIFIED 仅确认MD2202零端限位配置，不会自动寻零或伪造homed。
+ * HOME_LIMIT_VERIFIED 确认 YDMTMCA 零端限位配置，不会自动寻零或伪造homed。
  */
 #define ROBOT_BOOT_SCAN_TRAVEL_CONFIRMED 0U
 #define ROBOT_BOOT_SCAN_MIN_PULSE 0

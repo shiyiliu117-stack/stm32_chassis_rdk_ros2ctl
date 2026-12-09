@@ -37,7 +37,8 @@ typedef struct {
     bool pending, auto_reply, use_scan, use_lift, scan_home_auto, scan_zero_works;
     uint32_t scan_status;
     int32_t scan_position, speed_raw;
-    uint16_t scan_alarm, lift_limit[2], lift_motion[2];
+    uint16_t scan_alarm, lift_registers[2][142];
+    uint32_t lift_motion[2];
     int32_t lift_position[2];
 } Fixture;
 
@@ -68,6 +69,15 @@ static void init(Fixture *f, uint32_t now)
     memset(f, 0, sizeof(*f));
     f->now = now; f->auto_reply = true; f->scan_zero_works = true;
     f->scan_status = 2U; /* X1高=未触发；初始状态不造出原点。 */
+    for (unsigned i = 0; i < 2U; ++i) {
+        f->lift_registers[i][102] = (uint16_t)(i + 2U);
+        f->lift_registers[i][112] = 0x8000U;
+        f->lift_registers[i][114] = (uint16_t)360000U;
+        f->lift_registers[i][115] = (uint16_t)(360000U >> 16U);
+        f->lift_registers[i][116] = 7200U;
+        f->lift_registers[i][118] = 10U;
+        f->lift_registers[i][120] = 3200U;
+    }
     RS485_BusConfig c; RS485_Bus_DefaultConfig(&c);
     RS485_Transport t = {tx_start, tx_abort, f};
     assert(RS485_Bus_InitTransport(&f->bus, &t, &c, now) == RS485_OK);
@@ -103,13 +113,15 @@ static uint16_t read_register(Fixture *f, uint8_t node, uint16_t reg)
         default: return 0U;
         }
     }
-    assert(node == 2U);
-    unsigned channel = reg >= 0x40U ? 1U : 0U;
-    switch (reg - (channel ? 0x20U : 0U)) {
-    case 0x26: return f->lift_limit[channel];
-    case 0x27: return f->lift_motion[channel];
-    case 0x28: return (uint16_t)((uint32_t)f->lift_position[channel] >> 16U);
-    case 0x29: return (uint16_t)f->lift_position[channel];
+    assert(node == 2U || node == 3U);
+    unsigned axis = node - 2U;
+    if (reg < 142U) return f->lift_registers[axis][reg];
+    switch (reg) {
+    case 250: return (uint16_t)f->lift_position[axis];
+    case 251: return (uint16_t)((uint32_t)f->lift_position[axis] >> 16U);
+    case 254: return 1U;
+    case 255: return (uint16_t)f->lift_motion[axis];
+    case 256: return (uint16_t)(f->lift_motion[axis] >> 16U);
     default: return 0U;
     }
 }
@@ -128,6 +140,9 @@ static void answer(Fixture *f)
         n = crc_append(reply, (uint16_t)(3U + count * 2U));
     } else {
         memcpy(reply, tx, 6U); n = crc_append(reply, 6U);
+        if (f->use_lift && tx[0] >= 2U && tx[0] <= 3U && tx[1] == 16U)
+            for (unsigned i = 0; i < count; ++i)
+                f->lift_registers[tx[0] - 2U][reg + i] = word(tx + 7U + i * 2U);
         if (tx[0] == 1U && reg == 0xd2U && f->scan_zero_works) f->scan_position = 0;
         if (tx[0] == 1U && reg == 0xc8U) f->scan_status &= ~0x300U;
         if (tx[0] == 1U && reg == 0xc9U) f->scan_status = f->scan_home_auto ? 0U : 0x302U;
@@ -417,41 +432,43 @@ static void test_lift_home_motion_and_cancel(void)
 {
     Fixture f; init(&f, 0U); init_devices(&f, false, true);
     LiftMotor_Command c = {.kind = LIFT_COMMAND_HOME};
+    assert(LiftMotor_CommandSubmit(&f.lift[0], &c, f.now) == RS485_NOT_READY);
+    run(&f, 1500U);
+    assert(writes(&f, 2U, 137U) == 0U && writes(&f, 3U, 137U) == 0U);
     f.lift[0].config.home_limit_verified = false;
-    assert(LiftMotor_CommandSubmit(&f.lift[0], &c, 0U) == RS485_NOT_READY);
+    assert(LiftMotor_CommandSubmit(&f.lift[0], &c, f.now) == RS485_NOT_READY);
     f.lift[0].config.home_limit_verified = true;
-    assert(LiftMotor_CommandSubmit(&f.lift[0], &c, 0U) == RS485_ACCEPTED);
+    assert(LiftMotor_CommandSubmit(&f.lift[0], &c, f.now) == RS485_ACCEPTED);
     run(&f, 400U); assert(f.lift[0].status.command_result == RS485_ACCEPTED && !f.lift[0].status.homed);
-    f.lift_limit[0] = 1U; f.lift_motion[0] = 1U;
+    f.lift_motion[0] = 0x10000001U;
     run(&f, 200U); assert(!f.lift[0].status.homed);
     f.lift_motion[0] = 0U; f.lift_position[0] = 1;
     run(&f, 200U); assert(!f.lift[0].status.homed);
     f.lift_position[0] = 0;
     run(&f, 200U); assert(f.lift[0].status.homed && f.lift[0].status.command_result == RS485_OK);
-    assert(writes(&f, 2U, 0x25U) == 1U);
+    assert(writes(&f, 2U, 137U) == 1U);
     LiftMotor_Status s; LiftMotor_GetStatus(&f.lift[0], f.now, &s);
-    assert(s.home_valid && s.limit_valid && s.motion_valid && s.position_valid);
-    uint32_t home_sample = s.home_ms;
+    assert(s.home_valid && !s.limit_valid && s.motion_valid && s.position_valid);
     LiftMotor_GetStatus(&f.lift[0], f.now + 1000U, &s);
-    assert(!s.home_valid && s.home_ms == home_sample);
-    c.kind = LIFT_COMMAND_ENABLE;
+    assert(!s.home_valid);
+    c.kind = LIFT_COMMAND_VELOCITY;
     assert(LiftMotor_CommandSubmit(&f.lift[0], &c, f.now) == RS485_UNSUPPORTED);
-    c.kind = LIFT_COMMAND_MOVE_ABSOLUTE; c.value = 0x12345678; c.speed_raw = 1000U;
+    c.kind = LIFT_COMMAND_MOVE_ABSOLUTE; c.value = 20; c.speed_raw = 1000U;
     assert(LiftMotor_CommandSubmit(&f.lift[1], &c, f.now) == RS485_ACCEPTED);
     run(&f, 400U); assert(f.lift[1].status.command_result == RS485_OK);
-    for (unsigned i = 0; i < f.sent_count; ++i) if (word(f.sent[i].bytes + 2U) == 0x42U) {
-        const uint8_t expected[4] = {0x12U, 0x34U, 0x56U, 0x78U};
-        assert(memcmp(f.sent[i].bytes + 7U, expected, 4U) == 0);
-    }
-    assert(f.lift[1].status.position_pulse == 0);
+    assert(writes(&f, 3U, 129U) == 1U && writes(&f, 3U, 128U) == 1U);
+    const uint16_t expected[] = {0, 0, 0xffff, 0xffff, 0, 0x3f80, 0, 0x4248};
+    assert(memcmp(&f.lift_registers[1][129], expected, sizeof(expected)) == 0);
     c.kind = LIFT_COMMAND_HOME;
     assert(LiftMotor_CommandSubmit(&f.lift[1], &c, f.now) == RS485_ACCEPTED);
     run(&f, 200U);
     assert(LiftMotor_Stop(&f.lift[1], f.now) == RS485_ACCEPTED);
     run(&f, 250U); assert(!f.lift[1].status.homed);
-    assert(writes(&f, 2U, 0x44U) == 1U);
+    assert(writes(&f, 3U, 101U) == 2U);
+    unsigned stop_count = 0U;
     for (unsigned i = 0; i < f.sent_count; ++i)
-        if (word(f.sent[i].bytes + 2U) == 0x44U) assert(word(f.sent[i].bytes + 4U) == 1U);
+        if (f.sent[i].bytes[0] == 3U && word(f.sent[i].bytes + 2U) == 101U)
+            assert(word(f.sent[i].bytes + 4U) == (stop_count++ ? 4096U : 0U));
     f.lift[1].config.home_timeout_ms = 250U;
     assert(LiftMotor_CommandSubmit(&f.lift[1], &c, f.now) == RS485_ACCEPTED);
     run(&f, 450U);
@@ -459,19 +476,52 @@ static void test_lift_home_motion_and_cancel(void)
     assert(f.lift[1].status.stop_result == RS485_OK);
 }
 
+static bool persisted_speed_ok;
+static unsigned speed_save_count;
+static bool save_test_speed(uint8_t channel, uint16_t pps)
+{
+    assert(channel == 1U && (pps == 1250U || pps == 1500U));
+    ++speed_save_count;
+    return persisted_speed_ok;
+}
+
+static void test_lift_speed_config(void)
+{
+    Fixture f;
+    init(&f, 0U);
+    init_devices(&f, false, true);
+    run(&f, 1500U);
+    f.lift[0].config.persist_speed = save_test_speed;
+    persisted_speed_ok = true;
+    LiftMotor_Command c = {.kind = LIFT_COMMAND_SPEED_CONFIG, .speed_raw = 1250U};
+    assert(LiftMotor_CommandSubmit(&f.lift[0], &c, f.now) == RS485_ACCEPTED);
+    run(&f, 400U);
+    assert(f.lift[0].status.command_result == RS485_OK && speed_save_count == 1U);
+    assert(f.lift_registers[0][138] == 500U && f.lift_registers[0][140] == 1250U);
+    assert(f.lift[0].config.speed_limit_pps == 1250U && f.lift[1].config.speed_limit_pps == 1000U);
+
+    c.speed_raw = 1500U;
+    persisted_speed_ok = false;
+    assert(LiftMotor_CommandSubmit(&f.lift[0], &c, f.now) == RS485_ACCEPTED);
+    run(&f, 1700U);
+    assert(f.lift[0].status.command_result == RS485_IO_ERROR && speed_save_count == 2U);
+    assert(f.lift[0].configured && f.lift[0].config.speed_limit_pps == 1250U);
+    assert(f.lift_registers[0][140] == 1250U);
+}
+
 static void test_three_device_fairness(void)
 {
     Fixture f; init(&f, 0U); init_devices(&f, true, true);
     for (unsigned ms = 0U; ms < 3000U; ++ms) {
         tick(&f);
-        if (ms < 500U) continue;
+        if (ms < 1500U) continue;
         ScanMotor_Status s; ScanMotor_GetStatus(&f.scan, f.now, &s);
         assert(s.position_valid && s.status_valid && s.speed_valid && s.alarm_valid);
         assert(f.now - s.position_ms < 500U && f.now - s.status_ms < 500U &&
                f.now - s.speed_ms < 500U && f.now - s.alarm_ms < 500U);
         for (unsigned i = 0U; i < 2U; ++i) {
             LiftMotor_Status l; LiftMotor_GetStatus(&f.lift[i], f.now, &l);
-            assert(l.position_valid && l.motion_valid && l.limit_valid);
+            assert(l.position_valid && l.motion_valid && !l.limit_valid);
             assert(f.now - l.position_ms < 500U);
         }
     }
@@ -481,7 +531,7 @@ static void test_three_device_fairness(void)
         previous_md_tick = f.sent[i].tick;
     }
     assert(count > 25U);
-    for (unsigned i = 0U; i < f.sent_count; ++i) assert(f.sent[i].bytes[1] == 3U);
+    for (unsigned i = 0U; i < f.sent_count; ++i) if (f.sent[i].tick > 1500U) assert(f.sent[i].bytes[1] == 3U);
 }
 
 static void test_hal_callbacks_and_overflow(void)
@@ -523,17 +573,17 @@ static void test_irq_time_and_failed_write(void)
     assert(r.result == RS485_ACCEPTED);
     f.now = 5U; RS485_Bus_Task(&f.bus, f.now); assert(r.result == RS485_OK);
 
-    init(&f, 0U); init_devices(&f, false, true); f.auto_reply = false;
+    init(&f, 0U); init_devices(&f, false, true); run(&f, 1500U); f.auto_reply = false;
     LiftMotor_Command move = {.kind = LIFT_COMMAND_MOVE_ABSOLUTE, .value = 123, .speed_raw = 1000U};
-    assert(LiftMotor_CommandSubmit(&f.lift[0], &move, 0U) == RS485_ACCEPTED);
-    run(&f, 70U);
+    assert(LiftMotor_CommandSubmit(&f.lift[0], &move, f.now) == RS485_ACCEPTED);
+    run(&f, 150U);
     assert(f.lift[0].status.command_result == RS485_TIMEOUT);
-    assert(writes(&f, 2U, 0x22U) == 0U); /* 最大速度写ACK失败，不继续运动。 */
-    assert(!f.lift[0].status.position_valid && !f.lift[0].status.homed);
+    assert(writes(&f, 2U, 128U) == 0U); /* 最大速度写ACK失败，不继续运动。 */
+    assert(!f.lift[0].status.motion_valid && !f.lift[0].status.homed);
     assert(f.lift[0].status.stop_result == RS485_ACCEPTED);
     f.auto_reply = true; f.pending = false; run(&f, 250U);
     assert(f.lift[0].status.command_result == RS485_TIMEOUT); /* STOP成功不能洗掉原失败。 */
-    assert(f.lift[0].status.stop_result == RS485_OK && writes(&f, 2U, 0x24U) == 1U);
+    assert(f.lift[0].status.stop_result == RS485_OK && writes(&f, 2U, 101U) == 2U);
 }
 
 int main(void)
@@ -548,6 +598,7 @@ int main(void)
     test_scan_profile_failure_and_cancel();
     test_scan_home();
     test_lift_home_motion_and_cancel();
+    test_lift_speed_config();
     test_three_device_fairness();
     test_hal_callbacks_and_overflow();
     test_irq_time_and_failed_write();

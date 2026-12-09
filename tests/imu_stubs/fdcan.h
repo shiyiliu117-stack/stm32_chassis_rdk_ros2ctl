@@ -10,13 +10,13 @@ typedef enum {HAL_FDCAN_STATE_RESET, HAL_FDCAN_STATE_READY,
 typedef struct {uint32_t marker;} FDCAN_GlobalTypeDef;
 typedef struct {uint32_t CCFG;} TestCcu;
 typedef struct {uint32_t marker;} GPIO_TypeDef;
-extern FDCAN_GlobalTypeDef test_fdcan1, test_fdcan2;
+extern FDCAN_GlobalTypeDef test_fdcan1, test_fdcan3;
 extern TestCcu test_ccu;
-extern GPIO_TypeDef test_gpio_b;
+extern GPIO_TypeDef test_gpio_d;
 #define FDCAN1 (&test_fdcan1)
-#define FDCAN2 (&test_fdcan2)
+#define FDCAN3 (&test_fdcan3)
 #define FDCAN_CCU (&test_ccu)
-#define GPIOB (&test_gpio_b)
+#define GPIOD (&test_gpio_d)
 #define FDCANCCU_CCFG_CDIV UINT32_C(0x000F0000)
 #define SRAMCAN_BASE UINT32_C(0x4000AC00)
 typedef struct {
@@ -42,7 +42,7 @@ extern FDCAN_HandleTypeDef hfdcan1;
 extern bool test_clock_enabled;
 extern unsigned test_gpio_clock_enables;
 #define __HAL_RCC_FDCAN_IS_CLK_ENABLED() (test_clock_enabled)
-#define __HAL_RCC_GPIOB_CLK_ENABLE() ((void)++test_gpio_clock_enables)
+#define __HAL_RCC_GPIOD_CLK_ENABLE() ((void)++test_gpio_clock_enables)
 #define ENABLE 1U
 #define DISABLE 0U
 #define FDCAN_FRAME_CLASSIC 0U
@@ -66,13 +66,13 @@ extern unsigned test_gpio_clock_enables;
 #define FDCAN_IT_ARB_PROTOCOL_ERROR (1U << 27)
 #define FDCAN_IT_DATA_PROTOCOL_ERROR (1U << 28)
 #define RCC_PERIPHCLK_FDCAN 1U
-#define GPIO_PIN_5 (1U << 5)
-#define GPIO_PIN_6 (1U << 6)
+#define GPIO_PIN_12 (1U << 12)
+#define GPIO_PIN_13 (1U << 13)
 #define GPIO_MODE_AF_PP 2U
 #define GPIO_NOPULL 0U
 #define GPIO_SPEED_FREQ_VERY_HIGH 3U
-#define GPIO_AF9_FDCAN2 9U
-typedef enum {FDCAN2_IT0_IRQn=20, FDCAN2_IT1_IRQn=21} IRQn_Type;
+#define GPIO_AF5_FDCAN3 5U
+typedef enum {FDCAN3_IT0_IRQn=20, FDCAN3_IT1_IRQn=21} IRQn_Type;
 
 uint32_t HAL_RCCEx_GetPeriphCLKFreq(uint64_t clock);
 HAL_FDCAN_StateTypeDef HAL_FDCAN_GetState(const FDCAN_HandleTypeDef *handle);
@@ -85,9 +85,13 @@ HAL_StatusTypeDef HAL_FDCAN_ConfigGlobalFilter(FDCAN_HandleTypeDef *handle, uint
 HAL_StatusTypeDef HAL_FDCAN_ConfigRxFifoOverwrite(FDCAN_HandleTypeDef *handle, uint32_t fifo, uint32_t mode);
 HAL_StatusTypeDef HAL_FDCAN_ConfigInterruptLines(FDCAN_HandleTypeDef *handle, uint32_t mask, uint32_t line);
 HAL_StatusTypeDef HAL_FDCAN_DeactivateNotification(FDCAN_HandleTypeDef *handle, uint32_t mask);
+HAL_StatusTypeDef HAL_FDCAN_ActivateNotification(FDCAN_HandleTypeDef *handle, uint32_t mask, uint32_t indexes);
+void Test_ClearFdcanFlags(FDCAN_HandleTypeDef *handle, uint32_t flags);
+#define __HAL_FDCAN_CLEAR_FLAG(handle, flags) Test_ClearFdcanFlags(handle, flags)
 void HAL_GPIO_Init(GPIO_TypeDef *port, const GPIO_InitTypeDef *gpio);
 void HAL_GPIO_DeInit(GPIO_TypeDef *port, uint32_t pins);
 void HAL_NVIC_DisableIRQ(IRQn_Type irq);
+void HAL_NVIC_EnableIRQ(IRQn_Type irq);
 void HAL_NVIC_ClearPendingIRQ(IRQn_Type irq);
 void HAL_NVIC_SetPriority(IRQn_Type irq, uint32_t priority, uint32_t subpriority);
 
@@ -126,6 +130,6 @@ uint32_t HAL_FDCAN_GetRxFifoFillLevel(const FDCAN_HandleTypeDef *handle, uint32_
 HAL_StatusTypeDef HAL_FDCAN_GetRxMessage(FDCAN_HandleTypeDef *handle, uint32_t fifo,
                                         FDCAN_RxHeaderTypeDef *header, uint8_t *data);
 void HAL_FDCAN_IRQHandler(FDCAN_HandleTypeDef *handle);
-/* 不提供NVIC_EnableIRQ、ActivateNotification、发送、RCC重配和共享时钟关断API：
- * 若本阶段BSP越界调用它们，测试构建必须失败，而非用空函数掩盖副作用。 */
+/* 启用通知/NVIC的替身断言调用顺序。仍不提供发送、RCC重配或共享时钟关断API，
+ * BSP越界调用时构建必须失败，而不是用空函数掩盖副作用。 */
 #endif

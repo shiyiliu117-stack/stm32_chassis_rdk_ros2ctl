@@ -14,6 +14,7 @@
 #include "drivers/probe/probe_lift_motor.h"
 #include "communication/ros2/ros2_protocol.h"
 #include "app/robot.h"
+#include "communication/ros2/imu_telemetry.h"
 #include "usart.h"
 
 #include <string.h>
@@ -73,6 +74,19 @@ static Ros2ControlDiagnostics ros2_diagnostics;
 static uint32_t ros2_last_accessory_tick;
 static uint8_t ros2_scan_sequence;
 static uint8_t ros2_aux_sequence;
+static uint32_t imu_last_status_tick;
+#ifdef CAN3_RAW_DIAG
+static uint32_t imu_last_data_tick, imu_last_generation;
+static uint32_t imu_sent_count[IMU_CAN_DATA_COUNT];
+static bool imu_sent[IMU_CAN_DATA_COUNT];
+#else
+/* 一帧 FDILink 产生两条遥测。独立缓存防止突发输入占满 ACK 共用队列。 */
+#define IMU_PENDING_CAPACITY 64U
+static uint8_t imu_pending[IMU_PENDING_CAPACITY][ROS2_IMU_DATA_LENGTH];
+static unsigned imu_pending_head, imu_pending_count;
+#endif
+static uint8_t imu_data_sequence, imu_status_sequence;
+
 
 static uint32_t ros2_last_status_tick;
 static uint32_t ros2_last_motor_uv_diag_tick;
@@ -229,6 +243,22 @@ uint8_t Ros2Control_QueueTx(const uint8_t *frame, uint8_t length)
     return Ros2Control_QueueTxInternal(frame, length, 0U);
 }
 
+#ifdef CAN3_RAW_DIAG
+/** 经典 CAN 数据帧：长度 28，扩展标志、DLC、取帧 tick、ID、序号、8 字节载荷和 CRC。 */
+void Ros2Control_ReportCan3Raw(const ImuCan_Frame *raw, uint32_t tick, uint32_t count)
+{
+    uint8_t frame[28] = {ROS2_FRAME_HEAD1, ROS2_FRAME_HEAD2, 0x6FU, (uint8_t)count};
+    frame[4] = raw->is_extended ? 1U : 0U;
+    frame[5] = raw->length;
+    Ros2Protocol_WriteU32(frame + 6, tick);
+    Ros2Protocol_WriteU32(frame + 10, raw->id);
+    Ros2Protocol_WriteU32(frame + 14, count);
+    memcpy(frame + 18, raw->data, raw->length);
+    Ros2Protocol_WriteU16(frame + 26, Ros2Protocol_Crc16(frame, 26));
+    (void)Ros2Control_QueueTx(frame, sizeof(frame));
+}
+#endif
+
 void Ros2Control_GetDiagnostics(Ros2ControlDiagnostics *diagnostics)
 {
     uint32_t primask;
@@ -290,6 +320,19 @@ static void Ros2Control_ServiceTx(void)
     }
 
     memcpy(ros2_tx_active, entry.data, entry.length);
+    /* 排队时间必须计入样本年龄：只在真正发送前更新快照tick，保留源接收tick。
+     * 旧generation帧或诊断不可读时直接丢弃，不能在重启后回放旧姿态。
+     * ServiceTx只在主循环调用，不在UART完成中断里访问IMU软件对象。
+     */
+    if (ros2_tx_active[2] == ROS2_FRAME_IMU_DATA ||
+        ros2_tx_active[2] == ROS2_FRAME_IMU_STATUS) {
+        ImuService_Diagnostics diagnostics = {0};
+        if (!ImuService_GetDiagnostics(&diagnostics) ||
+            !ImuTelemetry_PrepareTx(ros2_tx_active, entry.length, HAL_GetTick(), &diagnostics)) {
+            ros2_tx_busy = 0U;
+            return;
+        }
+    }
     if (entry.prepare_time_sync != 0U) {
         Ros2Protocol_WriteU64(&ros2_tx_active[14], Ros2Control_TimeUs());
         crc = Ros2Control_Crc16(ros2_tx_active, 22U);
@@ -884,6 +927,7 @@ static RobotResult Ros2Control_SendAxisDetail(uint8_t sequence, uint8_t id)
     if (feedback.error_valid) flags |= 0x80U;
     Ros2Protocol_WriteAxisDetailPayload(&frame[4], id, flags, feedback.position_pulse,
         feedback.error_code, feedback.sample_tick_ms, HAL_GetTick());
+    Ros2Protocol_WriteU16(&frame[18], Robot_GetAuxConfiguredSpeed(id));
     Ros2Control_SendPayload(ROS2_FRAME_AXIS_DETAIL, sequence, frame, sizeof(frame));
     return result;
 }
@@ -1056,6 +1100,8 @@ static void Ros2Control_ProcessFrame(void)
             break;
         }
         case ROS2_CMD_SCAN_HOME: result = Robot_ScanHome(&context); break;
+        case ROS2_CMD_AUX_SPEED_CONFIG:
+            result = Robot_AuxConfigureSpeed(&context, frame.payload[0], Ros2Protocol_ReadU16(&frame.payload[1])); break;
         case ROS2_CMD_AUX_HOME: result = Robot_AuxHome(&context, frame.payload[0]); break;
         case ROS2_CMD_SERVO_ANGLE:
             result = Robot_ServoSetAngle(&context, frame.payload[0],
@@ -1066,6 +1112,11 @@ static void Ros2Control_ProcessFrame(void)
             result = Ros2Control_SendCapabilities(frame.sequence); break;
         case ROS2_CMD_OPERATION_QUERY:
             result = Ros2Control_SendOperation(frame.sequence, Ros2Protocol_ReadU32(frame.payload)); break;
+        case ROS2_CMD_CHASSIS_ROTATE:
+            result = Robot_RotateRelativeDeg(&context, Ros2Control_ReadF32(frame.payload),
+                Ros2Control_ReadF32(frame.payload+4)); break;
+        case ROS2_CMD_CHASSIS_ROTATE_STOP:
+            result = Robot_Stop(&context, VEHICLE_MODULE_BIT(VEHICLE_MODULE_CHASSIS), false); break;
         case ROS2_CMD_HEARTBEAT:
             result = Robot_Heartbeat(&context, Ros2Protocol_ReadU32(frame.payload)); break;
         case ROS2_CMD_CLEAR_FAULT:
@@ -1087,6 +1138,89 @@ static void Ros2Control_ProcessFrame(void)
  * @brief Ros2Control_Init：ROS2 底盘命令与电机反馈桥接层中的专用函数。
  * @details 对外行为以对应头文件声明为准；参数单位、边界条件和硬件副作用在函数体关键分支处继续说明。
  */
+#ifndef CAN3_RAW_DIAG
+bool Ros2Control_BufferImuSample(ImuCan_DataItem first, ImuCan_DataItem second,
+    const ImuCan_Feedback *feedback, const ImuService_Diagnostics *diagnostics)
+{
+    if (imu_pending_count > IMU_PENDING_CAPACITY - 2U) return false;
+    unsigned slot = (imu_pending_head + imu_pending_count) % IMU_PENDING_CAPACITY;
+    unsigned next = (slot + 1U) % IMU_PENDING_CAPACITY;
+    uint32_t now = HAL_GetTick();
+    if (!ImuTelemetry_Data(imu_pending[slot], imu_data_sequence, first, now, feedback, diagnostics) ||
+        !ImuTelemetry_Data(imu_pending[next], (uint8_t)(imu_data_sequence + 1U), second, now, feedback, diagnostics))
+        return false;
+    imu_data_sequence += 2U;
+    imu_pending_count += 2U;
+    return true;
+}
+
+/** 保留公共发送队列的大部分空间给其他模块。队列紧张时下一轮重试原样本。 */
+static void drain_imu_samples(void)
+{
+    while (imu_pending_count && ros2_tx_count < ROS2_TX_QUEUE_DEPTH / 4U) {
+        if (!Ros2Control_QueueTx(imu_pending[imu_pending_head], ROS2_IMU_DATA_LENGTH)) break;
+        imu_pending_head = (imu_pending_head + 1U) % IMU_PENDING_CAPACITY;
+        --imu_pending_count;
+    }
+}
+#endif
+
+/** IMU低优先级遥测：沿用队列预留ACK容量，不阻塞，不发送任何运动/查询命令。 */
+static void Ros2Control_SendImu(uint32_t now)
+{
+    const bool status_due = (uint32_t)(now - imu_last_status_tick) >= 100U;
+#ifdef CAN3_RAW_DIAG
+    const bool data_due = (uint32_t)(now - imu_last_data_tick) >= 20U;
+    if (!data_due && !status_due) {
+        return;
+    }
+#else
+    drain_imu_samples();
+    if (!status_due) return;
+#endif
+    ImuCan_Feedback feedback = {0};
+    ImuService_Diagnostics diagnostics = {0};
+    if (!ImuService_GetFeedback(&feedback) || !ImuService_GetDiagnostics(&diagnostics)) {
+        return;
+    }
+    /* 读取缓存后再取同源tick，不能把刚入队的新样本误判为“未来”。 */
+    now = HAL_GetTick();
+#ifdef CAN3_RAW_DIAG
+    if (imu_last_generation != diagnostics.transport.generation) {
+        memset(imu_sent, 0, sizeof(imu_sent));
+        imu_last_generation = diagnostics.transport.generation;
+    }
+#endif
+    uint8_t frame[ROS2_IMU_STATUS_LENGTH];
+    /* 没有设备也定期发状态，主机才能区分“服务已启动但无样本”和串口无协议。 */
+    if (status_due) {
+        imu_last_status_tick = now;
+        if (ImuTelemetry_Status(frame, imu_status_sequence, now, &feedback, &diagnostics) &&
+            Ros2Control_QueueTx(frame, ROS2_IMU_STATUS_LENGTH)) {
+            ++imu_status_sequence;
+        }
+    }
+#ifdef CAN3_RAW_DIAG
+    if (data_due) {
+        imu_last_data_tick = now;
+        for (unsigned item = 0U; item < IMU_CAN_DATA_COUNT; ++item) {
+            if (!feedback.meta[item].received || (imu_sent[item] &&
+                imu_sent_count[item] == feedback.meta[item].update_count)) {
+                continue;
+            }
+            if (ImuTelemetry_Data(frame, imu_data_sequence, (ImuCan_DataItem)item,
+                    now, &feedback, &diagnostics) &&
+                Ros2Control_QueueTx(frame, ROS2_IMU_DATA_LENGTH)) {
+                ++imu_data_sequence;
+                imu_sent[item] = true;
+                imu_sent_count[item] = feedback.meta[item].update_count;
+            }
+            /* 队列满不标已发送，下轮重试最新缓存；不能刷新原CAN接收时间。 */
+        }
+    }
+#endif
+}
+
 void Ros2Control_Init(void)
 {
     Ros2Control_TimeInit();
@@ -1103,6 +1237,17 @@ void Ros2Control_Init(void)
     ros2_last_accessory_tick = HAL_GetTick();
     ros2_scan_sequence = 0U;
     ros2_aux_sequence = 0U;
+    imu_last_status_tick = HAL_GetTick();
+#ifdef CAN3_RAW_DIAG
+    imu_last_data_tick = imu_last_status_tick;
+    imu_last_generation = 0U;
+
+    memset(imu_sent, 0, sizeof(imu_sent));
+    memset(imu_sent_count, 0, sizeof(imu_sent_count));
+#else
+    imu_pending_head = imu_pending_count = 0U;
+#endif
+    imu_data_sequence = imu_status_sequence = 0U;
     ros2_last_status_tick = HAL_GetTick();
     ros2_last_motor_uv_diag_tick = HAL_GetTick();
     ros2_last_motor_parameters_tick = HAL_GetTick();
@@ -1256,6 +1401,7 @@ void Ros2Control_Task(void)
         Ros2Control_SendMotorTemperature();
     }
 
+    Ros2Control_SendImu(HAL_GetTick());
     Ros2Control_ServiceTx();
 
 }

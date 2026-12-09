@@ -29,16 +29,16 @@ static bool config_ok(const RS485_BusConfig *c)
 {
     return c != NULL && c->quiet_ms >= 2U && c->quiet_ms <= 1000U &&
         c->recovery_ms >= c->quiet_ms && c->recovery_ms <= 60000U &&
-        c->node2_gap_ms >= 80U && c->node2_gap_ms <= 1000U &&
+        c->node2_gap_ms >= c->quiet_ms && c->node2_gap_ms <= 1000U &&
         c->queue_timeout_ms >= 100U && c->queue_timeout_ms <= 60000U;
 }
 
 static bool hal_start(void *context, const uint8_t *frame, uint16_t length)
 {
     RS485_Bus *b = context;
-    HAL_GPIO_WritePin(RS485_DE_GPIO_Port, RS485_DE_Pin, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(b->direction_port, b->direction_pin, GPIO_PIN_SET);
     if (HAL_UART_Transmit_IT(b->uart, (uint8_t *)frame, length) != HAL_OK) {
-        HAL_GPIO_WritePin(RS485_DE_GPIO_Port, RS485_DE_Pin, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(b->direction_port, b->direction_pin, GPIO_PIN_RESET);
         return false;
     }
     return true;
@@ -49,7 +49,7 @@ static void hal_abort(void *context)
     RS485_Bus *b = context;
     /* 没有DMA；HAL Abort仅关本UART的中断状态，不等待外部设备。 */
     (void)HAL_UART_AbortTransmit(b->uart);
-    HAL_GPIO_WritePin(RS485_DE_GPIO_Port, RS485_DE_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(b->direction_port, b->direction_pin, GPIO_PIN_RESET);
 }
 
 RS485_Result RS485_Bus_InitTransport(RS485_Bus *b, const RS485_Transport *t,
@@ -69,10 +69,19 @@ RS485_Result RS485_Bus_InitTransport(RS485_Bus *b, const RS485_Transport *t,
 RS485_Result RS485_Bus_Init(RS485_Bus *b, UART_HandleTypeDef *uart,
                            const RS485_BusConfig *c, uint32_t now)
 {
+    if (uart == NULL || uart->Instance != USART3) return RS485_NOT_READY;
+    return RS485_Bus_InitWithDirection(b, uart, RS485_DE_GPIO_Port, RS485_DE_Pin, c, now);
+}
+
+RS485_Result RS485_Bus_InitWithDirection(RS485_Bus *b, UART_HandleTypeDef *uart,
+                                        GPIO_TypeDef *direction_port, uint16_t direction_pin,
+                                        const RS485_BusConfig *c, uint32_t now)
+{
     RS485_Transport t = {hal_start, hal_abort, b};
-    if (b == NULL || uart == NULL || !config_ok(c)) return RS485_INVALID_ARGUMENT;
-    /* 拒绝错误接线/串口配置，不擅自重做MX初始化或抢占已有HAL事务。 */
-    if (uart->Instance != USART3 || uart->Init.BaudRate != 115200U ||
+    if (b == NULL || uart == NULL || direction_port == NULL || direction_pin == 0U || !config_ok(c))
+        return RS485_INVALID_ARGUMENT;
+    /* 初始化由板级代码完成，只在串口空闲时注册接收。 */
+    if (uart->Init.BaudRate != 115200U ||
         uart->Init.WordLength != UART_WORDLENGTH_8B || uart->Init.Parity != UART_PARITY_NONE ||
         uart->Init.StopBits != UART_STOPBITS_1 || uart->Init.Mode != UART_MODE_TX_RX ||
         uart->Init.HwFlowCtl != UART_HWCONTROL_NONE ||
@@ -80,7 +89,9 @@ RS485_Result RS485_Bus_Init(RS485_Bus *b, UART_HandleTypeDef *uart,
         return RS485_NOT_READY;
     (void)RS485_Bus_InitTransport(b, &t, c, now);
     b->uart = uart;
-    HAL_GPIO_WritePin(RS485_DE_GPIO_Port, RS485_DE_Pin, GPIO_PIN_RESET);
+    b->direction_port = direction_port;
+    b->direction_pin = direction_pin;
+    HAL_GPIO_WritePin(b->direction_port, b->direction_pin, GPIO_PIN_RESET);
     if (HAL_UART_Receive_IT(uart, &b->rx_byte, 1U) != HAL_OK) {
         b->initialized = false;
         return RS485_IO_ERROR;
@@ -126,7 +137,7 @@ void RS485_Bus_OnTxComplete(RS485_Bus *b, UART_HandleTypeDef *uart)
 {
     if (b == NULL || !b->initialized || b->uart != uart) return;
     /* HAL TxCplt在TC（最后停止位已发完）触发，绝不在TXE阶段释放DE。 */
-    HAL_GPIO_WritePin(RS485_DE_GPIO_Port, RS485_DE_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(b->direction_port, b->direction_pin, GPIO_PIN_RESET);
     RS485_Bus_TxDoneISR(b, HAL_GetTick());
 }
 

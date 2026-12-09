@@ -46,9 +46,9 @@ typedef enum {
     VEHICLE_MODULE_REMOTE,       /**< UART5 SBUS 人工接管。 */
     VEHICLE_MODULE_CHASSIS,      /**< 达妙底盘电机整体。 */
     VEHICLE_MODULE_PROBE,        /**< 两路 TB6612 开环探头电机整体。 */
-    VEHICLE_MODULE_RS485,        /**< USART3 总线服务，供下列两个模块共享。 */
+    VEHICLE_MODULE_RS485,        /**< USART3 扫查总线服务。 */
     VEHICLE_MODULE_SCAN,         /**< 扫查电机（设备协议为 DMTP）。 */
-    VEHICLE_MODULE_AUX_AXES,     /**< 单台 MD2202 的升降、推杆两路轴。 */
+    VEHICLE_MODULE_AUX_AXES,     /**< USART2 上两台独立 YDMTMCA。 */
     VEHICLE_MODULE_PULSE,        /**< 预留编号；用户暂缓实现虚拟轴，当前不能启用。 */
     VEHICLE_MODULE_SERVO,        /**< 两路舵机；当前两种配置均不启用。 */
     VEHICLE_MODULE_COUNT         /**< 数组边界；当前位图最多允许 32 个模块。 */
@@ -101,7 +101,7 @@ typedef struct {
     VehicleModuleMask required_modules; /* 激活时必须就绪，须为 modules 子集 */
     VehicleChassisConfig chassis; /**< 仅描述底盘，不包含未标定的扫描机构行程。 */
     uint8_t scan_node_id;         /* 扫查电机：共享 USART3 上的 Modbus 从站 */
-    uint8_t md2202_node_id;       /* 一个驱动器两路轴，不是两个从站 */
+    uint8_t ydmt_node_id[2];      /* 辅助轴 M1、M2 分别对应的 USART2 Modbus 地址。 */
 } VehicleConfig;
 
 /* 本板固定接线的资源组；独占整个 TIM2，避免只检查通道而漏掉时基冲突。 */
@@ -114,12 +114,13 @@ typedef enum {
     VEHICLE_RESOURCE_TIM2_PA0_PA2 = 1U << 5,
     VEHICLE_RESOURCE_PROBE_PC10_PC11_PE0_PE1 = 1U << 6,
     VEHICLE_RESOURCE_USART3_PD8_PD9_PB14 = 1U << 7,
-    VEHICLE_RESOURCE_TIM1_PE13_PE9 = 1U << 8
+    VEHICLE_RESOURCE_TIM1_PE13_PE9 = 1U << 8,
+    VEHICLE_RESOURCE_USART2_PD4_PD5_PD6 = 1U << 9
 } VehicleResource;
 
 /**
- * 固定板级资源描述。exclusive_resources 位重叠即冲突；共享 UART3 的两个设备
- * 不重复认领串口，而依赖唯一的 RS485 模块。这里只检查静态资源，不调度运行时事务。
+ * 固定板级资源描述。exclusive_resources 位重叠即冲突。
+ * USART3 扫查与 USART2 辅助轴使用独立总线，由各自的 RS485 实例调度。
  * wiring 是人工阅读的接线说明，改它不会改变 CubeMX GPIO/时钟配置。
  */
 typedef struct {

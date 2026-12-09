@@ -17,13 +17,14 @@ class UserLayout(unittest.TestCase):
                          {"app", "config", "control", "communication", "drivers", "bsp"})
 
     def test_explicit_sources_match_enabled_modules(self):
-        """已接入的.c需显式登记；纯软件IMU解析器仍排除在运行固件之外。"""
+        """已实现的.c显式登记，包含主循环IMU服务和纯解析器。"""
         cmake = (USER / "CMakeLists.txt").read_text(encoding="utf-8")
         # 去掉注释再取源码清单，避免注释中的文件名误通过测试。
         active = re.sub(r"#[^\n]*", "", cmake)
         sources = re.findall(r"\$\{CMAKE_CURRENT_SOURCE_DIR\}/([^\s)]+\.c)", active)
+        if "${CMAKE_CURRENT_SOURCE_DIR}/${imu_service_source}" in active:
+            sources += re.findall(r"set\(imu_service_source\s+([^\s)]+\.c)\)", active)
         expected = {p.relative_to(USER).as_posix() for p in USER.rglob("*.c")}
-        expected.remove("drivers/imu/imu_can.c")
         self.assertEqual(len(sources), len(set(sources)), "不能重复编译同一个.c")
         self.assertEqual(set(sources), expected)
         self.assertNotRegex(active, r"(?i)\bGLOB(?:_RECURSE)?\b")

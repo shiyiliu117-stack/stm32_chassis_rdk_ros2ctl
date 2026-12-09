@@ -229,7 +229,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
     {
 		fdcan1_rx_callback();
     }
-    else if (hfdcan != NULL && hfdcan->Instance == FDCAN2)
+    else if (hfdcan != NULL && hfdcan->Instance == FDCAN3)
     {
         BspImuCan_OnRxFifo0(RxFifo0ITs);
     }
@@ -244,8 +244,8 @@ void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorSt
     if (hfdcan == NULL) {
         return;
     }
-    /* CAN2只记录/停收，不进入下方既有的自动bus-off恢复；CAN1行为不变。 */
-    if (hfdcan->Instance == FDCAN2) {
+    /* CAN3只记录/停收，不进入下方既有的自动bus-off恢复；CAN1行为不变。 */
+    if (hfdcan->Instance == FDCAN3) {
         BspImuCan_OnErrorStatus(ErrorStatusITs);
         return;
     }
@@ -263,10 +263,10 @@ void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef *hfdcan, uint32_t ErrorSt
 
 
 
-/** @brief 唯一HAL通用错误回调；非CAN2保持原HAL弱回调的空行为。 */
+/** @brief 唯一HAL通用错误回调；非CAN3保持原HAL弱回调的空行为。 */
 void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef *hfdcan)
 {
-    if (hfdcan != NULL && hfdcan->Instance == FDCAN2) {
+    if (hfdcan != NULL && hfdcan->Instance == FDCAN3) {
         BspImuCan_OnError(HAL_FDCAN_GetError(hfdcan));
     }
 }

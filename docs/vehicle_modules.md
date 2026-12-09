@@ -2,7 +2,7 @@
 
 核对日期：2026-10-29。对象：`stm32_chassis_rdk_ros2ctl` 当前 CMake 构建使用的源码。
 本文记录固件实际配置；板上连接器编号、线色、电源额定值和未接入设备不从源码推测。
-快速查阅：接线见第2节，底盘参数见第3节，统一接口见第5节，MD2202见第9节，
+快速查阅：接线见第2节，底盘参数见第3节，统一接口见第5节，YDMTMCA 见第9节，
 CAN见第11节，扫查寄存器见第12节，遥控见第13节，上位机协议见第14～15节，控制权见第16节。
 工程目录树、文件夹职责、文件说明和调用关系见第18节。
 
@@ -41,11 +41,12 @@ GPIO、hardware、独立驱动与控制器spawner使用同一开关；激活还�
 | SBUS 遥控 | UART5，PD2 RX；初始化还占 PC12 TX | 100000，8E2；极性沿用现有接线 | 已使用 |
 | 电源控制 | PC13 / PC14 主电源，PC15 5V | power() 同步控制 | 已使用，不能作为通用 Stop |
 | 底盘电机 | FDCAN1，PD0 RX / PD1 TX；TIM3 发送节拍 | 运行时经典 CAN 1 Mbps，电机 ID 1/2/3/4 | 已使用 |
+| DETA40-A | FDCAN3，PD12 RX / PD13 TX | 经典标准CAN 1Mbps；周期输出，不发问答 | 接收/解析/ROS遥测已编入，未接设备 |
 | TB6612 探头 1 | TIM2_CH3 / PA2；PC11 IN1 / PC10 IN2 | 内部编号 0；duty -1000～1000 | 已使用，无编码器反馈 |
 | TB6612 探头 2 | TIM2_CH1 / PA0；PE1 IN1 / PE0 IN2 | 内部编号 1；duty -1000～1000 | 已使用，无编码器反馈 |
 | 执行轴 RS485 | USART3，PD8 TX / PD9 RX，PB14 DE | 115200，8N1，共用总线 | 按配置初始化，中断收发 |
 | 扫查电机 | 上述 RS485，设备协议 DMTP | 从站 1；原点开关接驱动器 X1，不是 STM32 GPIO | `scan_motor.*` |
-| 升降/推杆 | 上述 RS485，设备 MD2202 | 一个从站 2；逻辑轴 1=升降，2=推杆 | `lift_motor.*` |
+| 升降/推杆 | USART2 PD5 TX / PD6 RX / PD4 DE | YDMTMCA M1 地址 2，M2 地址 3 | `lift_motor.*` |
 | 虚拟轴脉冲 | 历史 TIM1_CH3 / PE13、PE9 方向 | 不应与新舵机共用 | 本轮不实现 |
 | 舵机 1 / 2 | TIM1_CH3 / PE13；TIM1_CH1 / PE9 | 50 Hz，500～2500 us；目标默认170°/80°，初始化不输出 | `servo_control.*` |
 
@@ -77,7 +78,7 @@ PA9/PA10 是 MCU UART 信号，不是 RS485 A/B；PD0/PD1 也不是 CAN_H/CAN_L�
 外部收发器、信号电平、共地、端接和接插件排列须结合实际板卡确认。
 SBUS 代码未启用 UART RX 反相，不能据此认定可以直接接任意接收机的反相信号。
 TB6612 没有单独的 STBY GPIO 控制接口；其板上固定连接待原理图确认。
-扫查原点开关接驱动器 X1；MD2202 限位接驱动器输入端，当前未映射到 STM32 GPIO。
+扫查原点开关接驱动器 X1；YDMTMCA 限位接驱动器输入端，当前未映射到 STM32 GPIO。
 
 ### 定时器与中断
 
@@ -99,9 +100,9 @@ TIM3 中断轮询发送，不应把源码旧注释“1ms”当作每个电机的
 
 - 舵机已从旧 TIM2 移到 TIM1 的 PE13/PE9，不占用 TB6612 的 PA0/PA2。
   TIM1 参数按实际时钟计算50Hz，不能盲用旧 PSC=239；虚拟轴保留资源冲突检查但当前不能启用。
-- DMTP、MD2202 共享一个 RS485 管理器；互斥范围是完整请求/应答事务，不只是发送。
+- DMTP 与 YDMTMCA 各自使用一条 RS485；每条总线互斥范围是完整请求/应答事务，不只是发送。
 - TIM3 必须保留给底盘节拍；当前时钟推算值见上表，实机仍须验证。
-- 没有从原两套源码确认独立的涵道风机/负压、泵接口；底盘IMU当前未接入。
+- 没有从原两套源码确认独立的涵道风机/负压、泵接口；底盘IMU接收启动已接入，当前未接设备、未实帧验证。
   不凭设备名称虚构配置；吸附安全策略另行定义，停车不能默认关闭吸附电源。
 
 ## 3. 底盘参数基线
@@ -171,7 +172,7 @@ VehicleConfigResult result = VehicleConfig_SetModules(
 | SetWheelSpeeds / GetWheelFeedback | 固定 M1～M4 顺序；履带未用槽位必须为零；真实轮轴单位 |
 | SetProbeDuty / GetProbeFeedback | 两路占空比；反馈是施加命令，不是实测速度/位置 |
 | ScanSetProfile / ScanMoveAbsolute / ScanHome / ScanSetCounter / ScanEnable / ScanClearAlarm | pulse、rpm、ms；机械回零与写计数器分离 |
-| AuxMoveAbsolute / AuxMoveRelative / AuxHome / AuxStop | MD2202 轴 1/2，位置原始 pulse；位置模式最大速度保留 raw，手册单位矛盾见下 |
+| AuxMoveAbsolute / AuxMoveRelative / AuxHome / AuxStop | YDMTMCA 轴 1/2，位置单位 pulse，速度参数单位 rad/s |
 | AuxSetVelocityPulseHz / GetAuxFeedback | 有符号pulse/s；位置计数、限位、运动状态分别判定有效性 |
 | PulseStart / PulseEnable | 保留接口，当前明确返回UNSUPPORTED |
 | ServoSetAngle / ServoStop / GetServoFeedback | deg；TIM1/PE13/PE9；反馈只代表施加目标，不表示实测角度 |
@@ -182,7 +183,7 @@ VehicleConfigResult result = VehicleConfig_SetModules(
 ACCEPTED 不是执行完成；到位必须有新鲜反馈，不能把目标值当实测值。
 查询和重复发布缓存命令不能冒充新运动意图，须区分链路心跳与操作源超时。
 停止/急停必须能取消普通操作，不能因普通队列忙而丢弃。Stop 不应直接调用 power(0)。
-MD2202 没有专用的普通使能寄存器，不能继承旧接口伪成功行为；
+YDMTMCA 附件层的普通使能返回 UNSUPPORTED；
 速度模式与位置模式的参数单位分开，反馈有效位不得用目标值或发包成功代替。
 
 ## 6. Humble 对齐与下一步
@@ -221,48 +222,22 @@ SANITIZE=1 bash tests/run_host_tests.sh
 异步RS485真实驱动与模拟设备、舵机时钟/脉宽/单通道输出，以及Robot运行时。
 测试不访问硬件；其中 ALL 位图仅模拟未来驱动齐全。编译及模拟通过不等于实物接线与停止响应已验收。
 
-## 9. MD2202 V2.0 手册核对
+## 9. YDMTMCA 辅助轴
 
-来源：同级 `LK-MD2202两路微型步进电机驱动器使用说明V2.0.pdf`，
-重点核对第 7～10 页使用说明及第 18～24 页寄存器表。
-下表是设备寄存器契约；位置/速度/回零/停止/反馈已接入，电流与保持力配置不在本轮接口中。
+两台驱动器使用 USART2，115200 8N1，M1 默认地址 2，M2 默认地址 3。
+DUCT 和 MAG 都可通过装配位启用 AUX_AXES；无需启用 USART3 的扫查模块。
 
-| 能力 | M1 寄存器 | M2 寄存器 | 契约 |
-|---|---|---|---|
-| 速度模式 | 0x001C/1D | 0x003C/3D | 有符号 32 位，-100000～100000；第7页说明为脉冲频率；0 减速停 |
-| 位置模式最大速度 | 0x001E/1F | 0x003E/3F | 0～100000；单位存在手册内部矛盾，暂保留 raw |
-| 相对脉冲移动 | 0x0020/21 | 0x0040/41 | 有符号 32 位 pulse；正反方向由符号决定 |
-| 绝对位置移动 | 0x0022/23 | 0x0042/43 | 0～2147483647 pulse；还需限制实际行程 |
-| 停止 | 0x0024 | 0x0044 | 0 减速，1 立即；位置模式只能写 1 |
-| 复位/寻零 | 0x0025 | 0x0045 | 写 1；会实际运动，不是简单清计数 |
-| 限位状态 | 0x0026 | 0x0046 | 0 未触发，1 触发 |
-| 运行状态 | 0x0027 | 0x0047 | 0 静止，1 正转，2 反转 |
-| 位置计数 | 0x0028/29 | 0x0048/49 | 有符号 32 位 pulse；不证明没有丢步或机构真实到位 |
-| 运行电流档 | 0x0012 | 0x0032 | 档位 8 为 H 桥关断；不能直接包装成无状态 enable/disable |
-| 停止保持电流 | 0x0019 | 0x0039 | 0 无保持，1 有保持；与停止命令不同 |
+| 用途 | 寄存器（十进制） | 动作 |
+| --- | --- | --- |
+| 驱动配置 | 102、106–109、112–121、138–141 | 检查站号及静止状态，配置运行/保持电流 700/400 mA、保持时间 200 ms，并验证反馈比例与回零速度 |
+| 定位 | 129–136、128 | 先写参数再触发；绝对目标用驱动器计数，相对目标在 STM32 计算成绝对值 |
+| 回零 | 137 | 写 1；观测到回零运行后，读到静止且位置为 0 才成功 |
+| 停止 | 101 | 优先写 0，再写 4096；保留保持电流 |
+| 反馈 | 250–256 | 位置、使能/故障和运动状态；独立限位数据未映射 |
 
-### 与旧代码不一致/尚需验证的地方
-
-1. **速度、相对运动、显式寻零及状态查询已接入。** B5 0x56为有符号pulse/s；
-   位置模式的最大速度仍保留raw，不能擅自换算成机械速度。
-2. **位置模式停止必须写 1。** 旧 `MD2202_Stop_NoWait()` 按 emergency=false 写 0，
-   不符合位置模式要求。新驱动统一写1保证位置模式也能停；普通停止与急停均为立即停止，不承诺减速曲线。旧参考工程未修改。
-3. **手册的单位存在矛盾。** 第9页最大速度说明为脉冲频率，第19/22页 0x001E/0x003E
-   却标“弧度/秒”。不依据其中一处擅自乘 2π、细分数或减速比；应找厂家确认或
-   在安全工装上以已知步距角/细分、时间和实际运动量验证。绝对位置换算也须确认丝杆导程等机械参数。
-   第8页“步距角÷细分数”与第20/22页位置备注“步距角×细分数”同样不一致，
-   不照搬表中乘法计算物理位移。
-4. **回零有前提。** 第7～10页要求位置控制设置零点限位或堵转限位并完成复位。
-   优先采用可验证的限位开关流程；不在本次初始化阶段自动执行堵转寻零。
-   反馈中将限位、运动和原点有效性分别标记，位置值为 0 本身不足以证明原点有效。
-5. **通信参数需要预配置。** 出厂是地址 1、9600；本工程期望 MD2202 地址 2、115200、8N1，
-   避免与 DMTP 地址 1 冲突。第23页 0x0051=7 明确列出 115200，虽然前部概述只列到 19200。
-   不能假设板子已经改好，也不在共用总线上盲发广播修改地址/波特率。
-6. **不伪造使能。** 手册未列专用 enable，但有电流/H桥关断与保持电流配置；
-   若以后需要这类操作，应明确保存/恢复电流设置及保持力风险，不能仅返回 true。
-
-读写使用 Modbus 功能码 0x03、0x06、0x10；32位量先高寄存器再低寄存器，
-每个寄存器高字节在前，CRC 低字节在前。与上位机 B5 负载小端格式不同，必须在驱动层转换。
+32 位值低寄存器在前，每个寄存器内高字节在前。位置速度沿用旧 ROS 的电机角速度 rad/s。
+出厂初始速度为 1000 pulse/s，每轴可通过 B5 0x6C 分别配置并掉电保存，0x67 末尾 u16 回报已确认速度。开机只做配置读回和轮询。回零前须确认驱动器零端限位并校准行程。
+连续速度和独立使能返回 UNSUPPORTED，0 速度请求仍可停车。
 
 ## 10. 附件串口接口与调用顺序
 
@@ -271,7 +246,7 @@ SANITIZE=1 bash tests/run_host_tests.sh
 | 模块/目的 | 请求 → 反馈 | 说明 |
 |---|---|---|
 | 扫查电机 | 40曲线、41绝对定位、42停、43使能、44写计数、45查询→46、47清设备报警、57回零 | pulse/rpm/ms；写计数不建立物理原点 |
-| 升降/推杆 | 50绝对定位、51停、54查询→55、56速度、58回零、65相对定位 | 轴1升降/2推杆；52普通使能不支持 |
+| 升降/推杆 | 50绝对定位、51停、54查询→55、58回零、65相对定位 | 轴1升降/2推杆；52普通使能和56非零速度不支持 |
 | 舵机 | 59角度、62单路停止、63查询→64 | 编号1/2；目标deg，反馈不是实测角度 |
 | 能力与操作 | 5A→5B、5C→5D、5E心跳、5F请求关联 | ACK仅表示接受；操作号用于查询完成/失败 |
 | 安全恢复 | 60清整车故障、61解除急停 | 必须显式调用且通过停稳/反馈/权限检查；不恢复旧运动 |
@@ -289,7 +264,7 @@ SANITIZE=1 bash tests/run_host_tests.sh
 6. 使用停止取消操作；发生故障先排除原因，再显式恢复。停车不切断吸附/公共电源。
 
 扫查驱动沿用起速0、运行10rpm、加速100ms、减速0ms及回零60rpm的源工程基线；
-非零减速时间当前明确拒绝。MD2202定位最大速度保留raw，不根据手册的矛盾单位擅自换算。
+非零减速时间当前明确拒绝。YDMTMCA 定位速度参数单位 rad/s。
 所有软件行程检查都不能替代机械限位、防坠与台架停机响应验收。
 
 ## 11. 达妙底盘电机 CAN 协议
@@ -332,11 +307,10 @@ SANITIZE=1 bash tests/run_host_tests.sh
 
 ## 12. RS485 与扫查电机寄存器
 
-### 共享总线
+### 两路总线
 
 USART3、115200、8N1，PB14高发送/低接收，中断方式收发，无DMA。
-扫查默认地址1，MD2202固定地址2；当前适配器不允许扫查使用地址2。
-MD2202须预先配置为地址2和115200，不能直接沿用出厂地址1/9600。
+扫查默认地址 1。辅助轴使用 USART2，PD4 高发送/低接收，预设 115200 8N1 和地址 2/3。
 
 | 功能码 | 请求格式（CRC之外均按字节顺序） | 正常回复 |
 |---|---|---|
@@ -353,16 +327,16 @@ CRC16-Modbus初值0xFFFF、多项式0xA001，CRC低字节先发。
 | 优先级 | 停止 > 普通命令 > 轮询，同级FIFO |
 | 队列 | 8项；普通请求最多占5项，预留3项给停止 |
 | 帧间静默 / 超时隔离 | 2ms / 100ms |
-| 地址2最小发送间隔 | 80ms；停止仍受物理事务和设备间隔约束 |
+| 地址2最小发送间隔 | USART3 保留 80ms 节流配置；USART2 为 2ms |
 | 队列等待超时 | 1000ms |
 | 扫查请求超时 / 轮询调度间隔 | 50ms / 40ms |
-| MD2202请求超时 / 每轴轮询调度间隔 | 60ms / 100ms |
+| YDMTMCA 请求超时 / 每轴轮询调度间隔 | 60ms / 100ms |
 | 反馈过期 | 独立驱动默认1000ms；本工程Robot初始化覆盖为500ms |
 
 轮询间隔是调度基线，不保证每个状态字段都按该周期获得新样本。
 停止可撤销排队动作；正在收发的事务要等回复或超时，不能从半帧中间打断插入。
 0x03回复不回显寄存器地址，超过隔离期的同地址同长度迟到回复仍有固有歧义。
-实现：[总线调度](../User/bsp/rs485_bus.c)、[扫查驱动](../User/drivers/scan/scan_motor.c)、[MD2202驱动](../User/drivers/lift/lift_motor.c)。
+实现：[总线调度](../User/bsp/rs485_bus.c)、[扫查驱动](../User/drivers/scan/scan_motor.c)、[YDMTMCA 驱动](../User/drivers/lift/lift_motor.c)。
 
 ### 扫查寄存器
 
@@ -387,7 +361,7 @@ CRC16-Modbus初值0xFFFF、多项式0xA001，CRC低字节先发。
 | 0x00D6 | 2 | 读转速，i32，高16位寄存器先发，单位0.01rpm |
 
 例如32位值0x11223344：扫查位置/目标在线数据为 `33 44 11 22`；
-扫查转速、MD2202的32位量在线数据为 `11 22 33 44`。
+扫查转速的示例为 `11 22 33 44`。YDMTMCA 的相同 32 位值按 `33 44 11 22` 发送。
 普通定位依次写完整缓存曲线，再写目标；某一步失败则不写目标。
 回零流程检查X1、等待停稳、检查报警、写零并重新读取位置/状态，默认总超时30s。
 单独写计数器不建立物理原点；状态bit15不作为可靠回零完成依据。
@@ -405,7 +379,7 @@ CRC16-Modbus初值0xFFFF、多项式0xA001，CRC低字节先发。
 探头反馈只表示施加的PWM；当前未接编码器、堵转电流或位置传感器。
 舵机初始化只暂存170°/80°，不输出；`Robot_ServoSetAngle()` 显式驱动指定通道，
 `Robot_ServoStop()` 仅撤销该通道PWM。撤销信号不等于切舵机电源或实测机械停稳。
-电源不是普通停车接口；当前没有单独的风机调速、负压传感器、耦合液泵或底盘IMU运行接入；IMU解析/初始化接口已独立实现，见第19节。
+电源不是普通停车接口；当前没有单独的风机调速、负压传感器、耦合液泵或底盘IMU实帧验收；IMU接收启动/解析/缓存已接通，见第19节。
 
 ### SBUS 接收
 
@@ -421,15 +395,11 @@ UART5为100000、8E2；HAL使用9位字长加偶校验，对应8位有效数据�
 | CH5 | 高位定速前进、低位后退，中位退出定速；回中不自动交权 |
 | CH7 | 高位使能底盘、低位停车失能，中位保持 |
 | CH8 | CH2/CH5直行速度挡，真实轮轴1/2/3rad/s |
-| CH11 | 持续回中至少500ms且至少5个有效帧后，人工低→高申请交还；高位不禁止再次接管 |
+| CH11 | 低位允许操作抢占；高位停止遥控拥有域并交还ROS2 |
 
 byte23 bit2=丢帧、bit3=接收机failsafe；触发后停车，不使用失控预置通道值。
 200ms没有有效SBUS帧即触发失联保护；恢复后需连续5帧运动通道回中再允许接管。
 不能以仲裁层2500ms租约替代这个200ms保护。
-
-回中只停车并保留遥控占用。CH11交还需在线、无重接管锁/故障、底盘反馈新鲜停稳且停止事务完成；
-失败的低→高边沿立即作废，须重新拨动。交还成功不启动车辆，ROS上位机仍须人工启动循迹。
-失联/故障释放不算人工交还；链路恢复保留原遥控占用，不能用回中或重连自动恢复。
 当前SBUS只绑定底盘和TB6612探头，未给扫查、升降、推杆、舵机绑定遥控通道。
 实现：[遥控与参数](../User/communication/remote/sbus_remote.c)、[探头驱动](../User/drivers/probe/probe_lift_motor.c)、[舵机驱动](../User/drivers/servo/servo_control.c)。
 
@@ -572,7 +542,7 @@ result和detail是两个独立字段，表格同行不代表只能配对使用�
 | 4 / 0x010 | PROBE探头电机 | 两路共用控制权 |
 | 5 / 0x020 | RS485总线 | 基础服务 |
 | 6 / 0x040 | SCAN扫查 | 单独控制域 |
-| 7 / 0x080 | AUX_AXES升降/推杆 | 两轴共用控制权，各轴独立运动/停止/速度意图监视 |
+| 7 / 0x080 | AUX_AXES升降/推杆 | 两轴共用控制权，各轴独立定位、回零和停止 |
 | 8 / 0x100 | PULSE虚拟轴 | 仅预留，当前不支持 |
 | 9 / 0x200 | SERVO舵机 | 两路共用控制权，可单路停止 |
 
@@ -607,14 +577,14 @@ SBUS当前只实际绑定底盘和探头；其余域虽支持统一来源仲裁�
 | 底盘指令限速、方向、手动参数 | [chassis_motor.h](../User/drivers/chassis/chassis_motor.h) |
 | CAN映射范围、欠压诊断 | [dm_motor_ctrl.h](../User/drivers/chassis/dm_motor_ctrl.h) |
 | UART引脚/格式、定时器、CAN、GPIO | [Core/Src](../Core/Src)、[main.h](../Core/Inc/main.h) |
-| 扫查/MD2202默认超时、轮询、回零参数 | [scan_motor.c](../User/drivers/scan/scan_motor.c)、[lift_motor.c](../User/drivers/lift/lift_motor.c) |
+| 扫查/YDMTMCA 默认超时、轮询、回零参数 | [scan_motor.c](../User/drivers/scan/scan_motor.c)、[lift_motor.c](../User/drivers/lift/lift_motor.c) |
 | 舵机频率、脉宽与角度接口 | [servo_control.h](../User/drivers/servo/servo_control.h) |
 | 独立模块组合与依赖检查 | [vehicle_config.c](../User/config/vehicle_config.c) |
 | 统一调用和单位约定 | [robot.h](../User/app/robot.h) |
 | 上位机命令号、长度、CRC与字段 | [ros2_protocol.h](../User/communication/ros2/ros2_protocol.h) |
 
 当前所有轴的TRAVEL_CONFIRMED默认0、MIN/MAX默认0；这些占位值不是可用机械行程。
-MD2202另有HOME_LIMIT_VERIFIED默认0；确认零端开关后设置，仍须本次启动显式回零成功。
+YDMTMCA 的 HOME_LIMIT_VERIFIED默认0；确认零端开关后设置，仍须本次启动显式回零成功。
 所有pulse到毫米的换算还需细分、传动比、丝杆导程或同步带参数，当前资料不编造换算系数。
 
 联调按以下顺序进行：
@@ -636,7 +606,7 @@ TIM1由舵机按需初始化；`.ioc`尚未完整同步，不能直接重新生�
 
 ### 目录总览
 
-以下为发布源码目录，厂商库只展开主要层级；本地构建与运行缓存不入库。
+以下为当前实际目录，厂商库和构建产物只展开主要层级。
 本工程以C11和启动汇编构建，各模块采用 `.c/.h`、结构体和函数接口组织。
 业务代码已在 `User/` 按职责分目录；自研设备位于小写 `User/drivers/`，与根目录ST原厂 `Drivers/` 区分。
 
@@ -644,14 +614,13 @@ TIM1由舵机按需初始化；`.ioc`尚未完整同步，不能直接重新生�
 stm32_chassis_rdk_ros2ctl/
 ├── README.md                     快速使用、编译与注意事项
 ├── docs/
-│   ├── vehicle_modules.md        本资料：模块、引脚、协议、工程结构
-│   └── vendor_links.txt          达妙厂商资料来源索引
+│   └── vehicle_modules.md        本资料：模块、引脚、协议、工程结构
 ├── Core/
 │   ├── Inc/                      应用入口、外设、中断及HAL配置头文件
 │   └── Src/                      main、外设初始化、中断、系统与C库适配
 ├── User/
-│   ├── CMakeLists.txt            业务源码显式清单；BSP已链接，解析器暂不链接
-│   ├── app/                     Robot统一入口、运行时、I/O转发
+│   ├── CMakeLists.txt            22个业务源码显式清单，含IMU接收/解析/服务及遥测
+│   ├── app/                     Robot统一入口、IMU服务、I/O转发
 │   ├── config/                  板级参数、启动装配、车型模板与资源校验
 │   ├── control/                 分域控制权、租约与安全保护
 │   ├── communication/
@@ -661,9 +630,9 @@ stm32_chassis_rdk_ros2ctl/
 │   │   ├── chassis/             底盘运动、达妙电机管理与设备协议
 │   │   ├── probe/               TB6612探头电机
 │   │   ├── scan/                横杆扫查电机
-│   │   ├── lift/                MD2202升降/推杆
+│   │   ├── lift/                YDMTMCA 升降/推杆
 │   │   ├── servo/               TIM1舵机
-│   │   └── imu/                 DETA40-A解析/软件初始化已实现，未运行接入
+│   │   └── imu/                 DETA40-A纯解析/缓存，由主循环服务调用
 │   └── bsp/                     FDCAN、RS485、延时、定时器计算
 ├── archive/
 │   └── User/                    原有3份历史备份，不编译
@@ -681,24 +650,31 @@ stm32_chassis_rdk_ros2ctl/
 │   ├── rs485_stubs/              主机测试所用HAL替身
 │   └── servo/                    舵机测试、运行脚本及mock/tim.h
 ├── tools/
-│   ├── inspect_robot.py          只读查询帧生成、串口查询和解析自测
-│   └── legacy/duct_web_client.html  早期外部Bridge网页工具（未验收当前协议兼容性）
+│   └── inspect_robot.py          只读查询帧生成、串口查询和解析自测
 ├── CMakeLists.txt                顶层构建入口，装配CubeMX与User子目录
 ├── CMakePresets.json             Debug/Release、Ninja、GNU工具链预设
 ├── startup_stm32h723xx.s          复位入口与中断向量表
 ├── STM32H723XG_FLASH.ld           Flash/RAM布局、代码数据段和故障保留段
 ├── stm32_chassis_ctrl.ioc         CubeMX配置，尚未完整同步当前实现
 ├── flash.sh                      编译后经ST-Link/OpenOCD烧录并复位
+├── duct_web_client.html          外部WebSocket控制客户端，不编入固件
+├── dm_sources.txt                达妙厂商资料链接索引，不编入固件
+├── .vscode/                      IDE构建、补全、ST-Link调试配置
+├── .settings/                    STM32 IDE工具包与工程元数据
 ├── .clangd                       clangd编译数据库路径配置
-└── .gitignore                    Git忽略规则
+├── .mxproject                    CubeMX辅助工程元数据
+├── .gitignore                    Git忽略规则
+├── build/                        编译缓存、目标文件、ELF/MAP及编译数据库
+├── out/                          另一套IDE/CMake构建输出
+└── data/                         本地状态/流存储，不属于固件数据分区
 ```
 
 ### User：配置、统一控制与驱动文件
 
 下表路径均相对 `User/`；`xxx.c/.h` 表示同目录下的实现和头文件。
 头文件引用从User根开始，例如 `#include "app/robot.h"`，不依赖多个同名搜索目录。
-`User/CMakeLists.txt`显式登记18个业务源文件（含未自动启用的CAN2 BSP），不使用递归GLOB；
-新增驱动在实现并审阅接入前不自动编译。IMU纯软件解析已独立实现/测试，但尚未登记进运行固件，见第19节。
+`User/CMakeLists.txt`显式登记22个业务源文件（含IMU BSP、解析器、服务及遥测编码器），不使用递归GLOB；
+新增驱动在实现并审阅接入前不自动编译。IMU软件服务和可选CAN3接收启动已接入main，待实帧验证，见第19节。
 
 本轮是文件归位与引用迁移，不改变函数、协议、参数或调度。目录表达职责，不声称
 已消除历史耦合：remote仍兼有USART1/A5回调，chassis_motor仍含运动控制，
@@ -711,26 +687,29 @@ stm32_chassis_rdk_ros2ctl/
 | `config/vehicle_config.c/.h` | 默认模板、模块位图、依赖、引脚资源及启动校验 | 新增模块或修改资源分配 |
 | `app/robot.c/.h` | 模块统一调用入口；激活、控制权门禁、反馈、动作记录、停止与超时 | 上层调用设备或扩展整车控制流程 |
 | `app/robot_io.h` | 声明Robot的HAL串口回调入口，实现位于robot.c | 将USART3收发/错误事件接入总线 |
+| `app/imu_service.c/.h` | 显式Start委托BSP启停、主循环有界解析、私有缓存和故障/代号门禁 | 启动接收、读取反馈/新鲜度/三层诊断 |
 | `control/control_authority.c/.h` | 分域控制权申请、人工抢占、释放、租约；同一.c还实现RobotSafety函数 | 调整来源优先级或控制域策略 |
 | `control/robot_safety_manager.h` | 安全状态、故障码和锁存API声明；无同名.c | 查询/扩展故障码，实现在control_authority.c |
+| `control/imu_rotation.c/.h`、`config/imu_rotation_config.h` | IMU定角纯计算与安装/PD参数，Robot负责执行 | 定角旋转与实测增益 |
+| `communication/ros2/imu_telemetry.c/.h` | IMU版本1逐项数据和状态编码、发送前年龄刷新 | 增加只读IMU反馈字段 |
 | `communication/ros2/ros2_protocol.c/.h` | B5帧CRC、长度、端序、流式解码、队列与字段校验 | 增加命令或修改帧格式 |
 | `communication/ros2/ros2control_bridge.c/.h` | B5命令到Robot的分发、ACK、反馈组包、发送队列、时间同步 | 接入ROS通信和新增反馈 |
 | `communication/remote/sbus_remote.c/.h` | UART5 SBUS、USART1的A5参数处理、串口HAL回调及遥控动作 | 遥控通道、失联处理、A5参数 |
 | `drivers/chassis/chassis_motor.c/.h` | 两轮/四轮底盘运动、方向补偿、减速比、限速及TIM3发送节拍 | 调整轮速和底盘运动学 |
 | `drivers/chassis/dm_motor_ctrl.c/.h` | 达妙电机对象管理、反馈分发、参数读回、欠压和新鲜度诊断 | 驱动器配置与CAN反馈管理 |
 | `drivers/chassis/dm_motor_drv.c/.h` | 达妙CAN报文打包/解析，速度、使能、寄存器等底层操作 | 修改达妙设备协议实现 |
-| `bsp/bsp_imu_can.c/.h` | FDCAN2配置/启停、中断取帧、64帧队列、接收统计；ISR/回调已连接但通知/NVIC关闭 | 下一步主循环消费、解析，再显式启用接收 |
+| `bsp/bsp_imu_can.c/.h` | FDCAN3配置/启停、残留帧丢弃、通知/IT0、中断队列及接收状态 | PD12/PD13接线、启停、错误及generation检查 |
 | `bsp/bsp_fdcan.c/.h` | CAN波特率、滤波、帧发送接收及HAL回调 | 修改CAN传输配置 |
-| `drivers/imu/imu_can.h`、`drivers/imu/imu_can.c` | DETA40-A纯解析：8类标准CAN报文、5个对外接口（含软件初始化）、逐项新鲜度和诊断；已独立测试，暂不链接固件 | BSP初始化/启停接口已写好但未调用；下一步再逐步接入接收流程 |
-| `drivers/probe/probe_lift_motor.c/.h` | 两路TB6612方向/PWM及施加命令缓存 | 探头直流电机；不是MD2202升降轴 |
+| `drivers/imu/imu_can.h`、`drivers/imu/imu_can.c` | DETA40-A纯解析：8类标准CAN报文、5个对外接口（含软件初始化）、逐项新鲜度和诊断；已链接固件 | 主循环服务独占该缓存；按厂家协议扩展解析 |
+| `drivers/probe/probe_lift_motor.c/.h` | 两路TB6612方向/PWM及施加命令缓存 | 探头直流电机；与 YDMTMCA 辅助轴独立 |
 | `bsp/rs485_bus.c/.h` | USART3共享异步事务、DE控制、CRC、队列、取消和超时 | 总线调度及新RS485设备接入 |
 | `drivers/scan/scan_motor.c/.h` | 扫查电机寄存器、曲线、定位、原点与报警状态机 | 横杆扫查轴控制 |
-| `drivers/lift/lift_motor.c/.h` | MD2202两路轴的定位、速度、回零、限位与停止 | 升降/推杆控制 |
+| `drivers/lift/lift_motor.c/.h` | YDMTMCA 两个站号的定位、回零、反馈与停止 | 升降/推杆控制 |
 | `drivers/servo/servo_control.c/.h` | TIM1两路舵机角度到PWM、通道启停、状态和时钟故障检查 | 舵机控制与脉宽标定 |
 | `bsp/timer_accessories.c/.h` | 纯计算定时器PSC/ARR、脉宽到计数值转换 | 定时器频率和精度计算 |
 | `bsp/delay.c/.h` | DWT微秒延时及毫秒辅助延时 | 底层短延时，不能用来阻塞等待轴到位 |
 
-这里的文件名有三个易混淆之处：`probe_lift_motor`是TB6612探头电机，`lift_motor`才是MD2202；
+这里的文件名有三个易混淆之处：`probe_lift_motor`是TB6612探头电机，`lift_motor`是 YDMTMCA；
 `robot_safety_manager.h`的实现实际在 `control_authority.c`；`ros2control_bridge`是STM32串口桥，
 ROS2的 `hardware_interface` 插件在上位机工程，不在这个固件工程里。
 
@@ -760,27 +739,28 @@ ROS2的 `hardware_interface` 插件在上位机工程，不在这个固件工程
 | 文件/文件夹 | 作用与范围 |
 |---|---|
 | `tests/run_host_tests.sh` | 汇总无硬件测试，产物写/tmp，不烧录、不连接串口 |
-| `tests/test_imu_rx_wiring.py` | 检查真实Core向量、唯一HAL回调、CAN1分支和CAN2禁止自动恢复；不替代硬件验证 |
-| `tests/test_bsp_imu_can.c`、`tests/imu_stubs/fdcan.h` | 真实BSP配合HAL替身验证23个场景：资源、生命周期、帧校验、队列/预算/回绕和故障；不接硬件 |
+| `tests/test_imu_rx_wiring.py` | 检查真实Core向量、唯一HAL回调、CAN1分支和CAN3禁止自动恢复；不替代硬件验证 |
+| `tests/test_bsp_imu_can.c`、`tests/imu_stubs/fdcan.h` | 真实BSP配合HAL替身验证30个场景，含空收、启动失败、重启残留和真实解析器联动；不接硬件 |
+| `tests/test_imu_service.c` | 真实服务/解析器配合队列替身：预算、原时间、故障交错、显式启动、停止和代号失效 |
 | `tests/test_imu_can.c` | IMU纯解析的固定字节向量、错误输入、独立新鲜度、回绕与随机帧测试；不使用HAL |
 | `tests/test_user_layout.py` | 检查User分层、头文件引用、源码清单和备份隔离，防止整理后路径失效 |
 | `tests/test_vehicle_config.c` | 配置模板、模块组合、依赖、冲突与启动校验 |
 | `tests/test_control_authority.c` | 分域控制、抢占、续租、超时和急停 |
 | `tests/test_ros2_protocol.c` | CRC、分包/粘包、长度、字段、停止优先和扩展反馈编码 |
-| `tests/test_rs485_motors.c` | 真实RS485/扫查/MD2202驱动配合模拟收发器和设备测试 |
+| `tests/test_rs485_motors.c` | 真实RS485/扫查/YDMTMCA 驱动配合模拟收发器和设备测试 |
 | `tests/test_robot_runtime.c`、`test_robot_runtime.sh` | Robot运行时、控制权、动作记录、反馈、停止与恢复测试 |
 | `tests/test_robot_adapters.h`、`tests/rs485_stubs/main.h` | 主机测试用替身与HAL类型，不编入实机固件 |
 | `tests/servo/` | 舵机定时器计算、脉宽、独立通道输出/停止测试；mock只用于测试 |
 | `tools/inspect_robot.py` | 默认生成只读查询帧；--self-test自测；--port才实际访问串口 |
-| `tools/legacy/duct_web_client.html` | 浏览器WebSocket页面，依赖外部Python Bridge，不直接实现STM32的A5/B5串口栈 |
-| `docs/vendor_links.txt` | 厂商资料来源索引，不作为当前装配/参数的唯一依据 |
-| `build/`、`out/`（不入库） | 自动生成缓存、对象、可执行固件和索引；不是应修改的源码 |
-| `data/`（不入库） | 本地记忆/流状态数据库，未列入固件CMake，不是板载日志或Flash分区 |
+| `duct_web_client.html` | 浏览器WebSocket页面，依赖外部Python Bridge，不直接实现STM32的A5/B5串口栈 |
+| `dm_sources.txt` | 厂商资料来源索引，不作为当前装配/参数的唯一依据 |
+| `build/`、`out/` | 自动生成缓存、对象、可执行固件和索引；不是应修改的源码 |
+| `data/` | 当前含stream_store和state_store.db目录；未列入固件CMake，不是板载日志或Flash分区 |
 
 网页中的默认半径40mm、轮距300mm与当前两种底盘基线不一致；它不能直接作为本工程配置依据，
 网页及外部Bridge对当前新增附件协议的兼容性尚未验收。
-发布版 `.clangd` 默认指向 `build/LinuxDebug/compile_commands.json`，与 README 的 Make 构建命令一致；
-若改用 Ninja Debug 预设，应自行调整为对应构建目录。
+`.clangd` 和VSCode补全配置指向 `build/Debug/compile_commands.json`；
+使用README中的LinuxDebug构建时，补全数据库应对应 `build/LinuxDebug/compile_commands.json`。
 这些是开发工具路径，不改变实际编译参数。
 
 以下3份历史备份已从 `User/` 移到 `archive/User/`，内容保留，文件名不变：
@@ -795,7 +775,7 @@ ROS2的 `hardware_interface` 插件在上位机工程，不在这个固件工程
 
 ```text
 启动：startup → SystemInit/C库初始化 → main → 配置校验与HAL初始化 → Robot_Init
-主循环：Sbus_Remote_Task → Robot_Task → Ros2Control_Task → 下一轮
+主循环：Sbus_Remote_Task → ImuService_ProcessRx → Robot_Task → Ros2Control_Task → 下一轮
 
 RDK控制：USART1中断 → A5/B5收包 → 主循环解析/分发 → Robot控制与安全门禁
 SBUS控制：UART5中断 → 帧与失联检查 → 遥控动作/控制权申请 → Robot
@@ -819,100 +799,191 @@ RS485动作由Robot_Task异步推进；中断负责事件与接收，主循环�
 新增业务源文件要加入顶层CMake。新增附件的正常调用从Robot进入，保持控制权、反馈和停止契约一致。
 
 
-## 19. DETA40-A IMU纯解析层（未接入硬件）
+## 19. DETA40-A IMU接收、解析和缓存
 
-源码为 `User/drivers/imu/imu_can.c/.h`；初始化BSP为 `User/bsp/bsp_imu_can.c/.h`。
-解析及软件初始化、FDCAN2配置/启停、中断取帧/队列均已实现；BSP编入固件并连接向量/回调，
-但不在main初始化或消费，通知/NVIC仍关闭，不发问答请求，无方向闭环或ROS上传。
-当前固件链接18个User源文件；纯解析器仍只由主机测试链接，尚未在主循环调用。
+常规固件选用 `app/imu_service_uart7.c`。DETA40 COM1 TX1 接 PE7/UART7_RX，RX1 接 PE8/UART7_TX，并共地。UART7 使用 921600、8N1 和循环 DMA，解析后的 IMU 数据由 USART1 以 B5 遥测发送。
 
-### 函数与报文
+下列 CAN3 模块用于 `CAN3_RAW_DIAG=ON` 构建；两种构建共用遥测编码器。
 
-- `ImuCan_Init()`：清除软件对象的反馈、有效标志、时间和计数；不操作硬件。
-- `ImuCan_DecodeFrame()`：校验标准经典数据帧、ID与精确长度，成功才提交对应数据。
-- `ImuCan_GetFeedback()`：复制缓存；成功只表示复制成功，不表示收齐/新鲜/设备健康。
-- `ImuCan_IsFresh()`：按掩码逐项检查“收到过且本地接收时间未超时”，不判断设备采样冻结。
-- `ImuCan_GetDiagnostics()`：读取更新/忽略/错误计数，不重置、不打印、不上传。
+- `bsp/bsp_imu_can.c/.h`：CAN3配置、启停、中断、原始队列与接收诊断。
+- `drivers/imu/imu_can.c/.h`：标准CAN协议解析、逐项反馈与新鲜度，不依赖HAL。
+- `app/imu_service.c/.h`：显式启动接收，主循环出队/解析，统一读取缓存和诊断。
+- `communication/ros2/imu_telemetry.c/.h`：纯小端/CRC编码器，不访问硬件；串口桥负责周期入队与发送。
+
+### 启动开关与未接IMU时的行为
+
+`User/config/robot_boot_config.h` 中的 `ROBOT_BOOT_IMU_ENABLED` 默认为1：
+1启动构建选定的接收接口；0只初始化IMU软件服务。该功能独立于车型，
+不加入 `ROBOT_BOOT_REQUIRED_MODULES`，普通控制不依赖IMU；只有显式定角动作使用其反馈并取得底盘域控制权。
+
+main先调用 `ImuService_Init()`，等CAN1、Robot等启动配置完成后调用
+`ImuService_Start()`。成功只表示接收链路启动，不等待设备在线或首帧。
+未接IMU时队列为空，所有meta.received为false、IsFresh为false；初始化失败则
+锁存IMU不可用并保留诊断，不进入Error_Handler、不停止底盘，也不自动循环重试。
+台架已从COM1经UART7接收数据并经USART1转发。新构建的ROS 2输出频率和实车定角精度待复测。
+
+### CAN3 诊断构建的配置、启停和残留帧
+
+PD12 RX/PD13 TX，AF5，必须经实际板级收发器连接CAN_H/CAN_L。采用经典标准CAN、
+普通模式、1Mbps；设备须预先由厂家上位机配置为FDI CAN周期输出，本程序不发问答请求。
+不臆造收发器STB/EN引脚，不改公共电源。普通CAN会正常ACK，但不发送应用控制/配置命令。
+
+CAN1须已完成最终初始化，共享FDCAN核时钟80MHz、CCU无额外分频；BSP只读检查，
+不重配RCC/PLL、CAN1或共享时钟。位时间80MHz/(1×(1+59+20))=1Mbps，采样点75%。
+CAN3 RAM使用[512,648)个32位字，包含8条精确ID滤波和32项8B RX FIFO0；
+当前CAN1为[0,200)字，按实际msgRam地址核对重叠。无TX缓冲/事件FIFO。
+
+| 接口 | 行为 |
+|---|---|
+| `BspImuCan_Init()` | 配置本路并保持通知/NVIC关闭；运行中重复Init拒绝，停止且无故障时幂等 |
+| `BspImuCan_Start()` | 丢弃残留、启动控制器、开放通知和NVIC IT0；重复正常Start不清缓存 |
+| `BspImuCan_Stop()` | 立即标记非运行，屏蔽本路通知/NVIC并停止控制器；不关共享时钟 |
+
+实际Start先关闭本路通知/NVIC，丢弃软件旧队列、递增generation，记录停止状态下
+硬件FIFO的旧帧数量。H7 HAL_GetRxMessage要求BUSY，因此先清旧事件标志并Start，
+然后在中断关闭时仅丢弃这份固定数量的旧帧（最多32），不打新时间、不入队、不解析。
+阻塞式FIFO保证启动后新帧排在旧帧之后；新帧留待正常中断，不用无限排空循环等待总线。
+最后ActivateNotification、设置running、EnableIRQ IT0；IT1不启用，优先级3低于CAN1的0。
+启动失败锁存faulted、关闭中断并尽力Stop；清理失败不能被当作硬件已经停止。
+
+Stop本身保留旧缓存和原时间供排查，但服务IsFresh立即因running=false返回false。
+每次实际Start生成新generation，完整Init也不倒回代号。服务在读取或处理时观察代号，
+使上一轮反馈立即失效，不必等新帧到来。显式 `ImuService_Start()` 负责Stop/Init、
+清软件状态再Start；ProcessRx从不自动恢复。原CAN1 MSP DeInit会关闭共享时钟，
+若重配CAN1，必须先停止CAN3并重新核对顺序，不支持任意热重配。
+
+### 中断接收与主循环解析
+
+```text
+FDCAN3 IT0 → BspImuCan_IrqHandler → 唯一HAL接收回调的CAN3分支
+           → BspImuCan_OnRxFifo0 → 64帧软件原始队列
+主循环 → ImuService_ProcessRx → ImuCan_DecodeFrame → 私有反馈缓存
+```
+
+ISR每次最多取32帧；使用64B临时区承接HAL按DLC复制的载荷，再校验标准/经典/数据帧、
+ID范围、DLC，只复制最多8B。每帧记录HAL_GetTick本机取帧时间，不是IMU采样或精确总线到达时间。
+队列64槽全部可用，满时丢新帧；head/tail自然回绕，交接使用保存/恢复PRIMASK的短临界区。
+超过预算则软件置pending；无新硬件事件时仍可续取FIFO。中断不解析、不打印/延时，
+不做HAL Stop/DeInit或电机控制。CAN1原接收与bus-off恢复分支保留，CAN3不进入旧自动恢复。
+
+HAL取帧失败、bus-off、通用HAL错误锁存故障并停收；warning/passive先记录。
+full/lost是硬件事件次数，不声称精确丢失帧数；启动主动丢弃数与正常接收数分别统计。
+
+main循环顺序为SBUS → ImuService_ProcessRx → Robot → ROS桥接。服务每次最多消费16帧，
+错误或故障丢弃帧同样占预算。使用原received_ms解析，不能以出队时间刷新旧数据。
+解析前后检查接收故障；故障时有界排出旧队列，但不提交解析结果、不刷新旧反馈时间。
+服务故障不会因BSP单独恢复而自动清除。正常停止时不消费残留，由下次Start主动丢弃。
+
+### 反馈字段与协议约定
 
 | CAN ID（十六进制） | 字节数 | 数据项 | 换算或保留约定 |
 |---|---:|---|---|
-| 0x305 | 8 | 四元数 | int16 / 32767，保持Q0..Q3顺序与符号，不归一化 |
-| 0x306 | 6 | roll/pitch/yaw | int16 × 0.0001 rad |
-| 0x290 | 6 | X/Y/Z角速度 | int16 × 0.001 rad/s |
-| 0x289 | 6 | X/Y/Z加速度 | int16 × 0.01 m/s²，不自动扣重力 |
-| 0x304 | 4 | 姿态时间 | 原始32位位模式，不自动扩展/与其他帧配时 |
-| 0x288 | 8 | IMU时间、状态、温度 | 前两项保留原始值；温度int16 × 0.01 ℃ |
-| 0x307 | 6 | 姿态精度 | int16 × 0.0001 rad，不是加速度，不生成协方差 |
-| 0x256 | 8 | 设备状态 | 时间、GENERAL、CLOCK原始值，不猜状态位 |
+| 0x305 | 8 | 四元数 | int16/32767，保持Q0..Q3顺序与符号，不归一化 |
+| 0x306 | 6 | roll/pitch/yaw | int16×0.0001 rad |
+| 0x290 | 6 | X/Y/Z角速度 | int16×0.001 rad/s |
+| 0x289 | 6 | X/Y/Z加速度 | int16×0.01 m/s²，不扣重力 |
+| 0x304 | 4 | 姿态时间 | 保留原始32位值，不自动扩展或跨报文配时 |
+| 0x288 | 8 | IMU时间、状态、温度 | 前两项保留原始值；温度int16×0.01 ℃ |
+| 0x307 | 6 | 姿态精度 | int16×0.0001 rad，不是加速度，不生成协方差 |
+| 0x256 | 8 | 设备状态 | 原始时间、GENERAL、CLOCK，不猜状态位 |
 
-所有多字节字段按小端逐字节读取，不依赖结构体强转、CPU对齐或主机端序。
-未知但合法的标准帧返回IGNORED；类型非法、长度不符和畸形四元数返回BAD_FRAME，
-不会覆盖任何已有反馈或刷新有效时间；诊断计数会正常累计。
-四元数模平方检查范围[0.99,1.01]是工程容差，不是厂家精度或设备健康指标。
-时间、状态等未知语义不参与就绪判定，姿态精度的负值/哨兵含义也不擅自解释。
+多字节字段按小端逐字节读取；未知合法标准帧为IGNORED，非法类型/长度/畸形四元数为BAD_FRAME。
+错误帧不覆盖合法缓存或刷新时间。四元数模平方[0.99,1.01]是工程容差，不是厂家精度指标。
+保留原始坐标，不做NED/ENU、安装角补偿、航向清零；全零四元数不是有效姿态。
+每类meta独立记录received、received_ms、update_count，不假定跨报文采样同步。
+精度负值/哨兵、时间和状态的未知语义均不擅自解释为健康或就绪。
 
-### 对象、并发和验证边界
+### 主循环调用接口
 
-使用前调用 `ImuCan_Init(&imu)` 或全零初始化，例如 `ImuCan imu = {0};`；这不启动硬件。
-全零四元数不是有效姿态，必须看各项meta.received；各项分别保存接收时间和更新次数。
-max_age_ms要求小于2^31，边界年龄等于阈值时仍算新鲜；支持正常毫秒tick回绕，
-但不能跨完整32位周期后继续信任旧缓存。不同报文默认不严格采样同步。
-本实现要求同一执行上下文访问；若未来ISR收包，先入队再由单一任务解析/读取。
-目前没有跨中断原子快照或跨任务锁，不能只加volatile就共享对象。
+| 函数 | 作用 |
+|---|---|
+| `ImuService_Init()` | 只初始化私有软件缓存、服务计数和锁存，不操作硬件 |
+| `ImuService_Start()` | 显式启动/恢复接收；无数据也能立即成功，失败只锁存IMU不可用 |
+| `ImuService_ProcessRx()` | 每轮最多出队/处理16帧，返回本次消费帧数 |
+| `ImuService_GetFeedback()` | 复制最后反馈；跨generation使旧反馈失效，true不等于数据可用 |
+| `ImuService_IsFresh(mask, now, max_age)` | 检查接收运行/故障及所需各项独立新鲜度 |
+| `ImuService_GetDiagnostics()` | 读取软件初始化、故障、消费/丢弃数、解析计数及BSP接收状态 |
 
-无硬件测试已加入 `bash tests/run_host_tests.sh`，覆盖8类报文、2,048种长度输入、
-大小端/符号/单位、无效帧不覆盖、新鲜度边界、tick与计数回绕、多实例和20,000帧随机输入。
-这不是实帧验证。下一步接主循环出队/解析，再显式启用通知/NVIC，台架核对实际CAN帧、
-四元数方向、设备时间和安装轴向；当前没有电机控制或ROS反馈接口变更。
+```c
+ImuCan_Feedback feedback;
+uint32_t now = HAL_GetTick(); /* 本轮ProcessRx之后重新取时。 */
+if (ImuService_IsFresh(IMU_CAN_MASK_QUATERNION | IMU_CAN_MASK_GYRO |
+                      IMU_CAN_MASK_ACCELERATION, now, 100U) &&
+    ImuService_GetFeedback(&feedback)) {
+    /* 100ms只是示例阈值；安装轴向、解算状态及采样同步仍须验证。 */
+}
+```
+
+Init/Start/ProcessRx及读取仅由同一主循环/任务调用，不在ISR共享缓存，不以volatile代替同步。
+max_age_ms小于2^31，年龄等于阈值算新鲜；正常tick回绕可用，不能跨完整32位周期继续信任旧样本。
+读取快照后仍可能发生新中断，IsFresh不是未来时刻的健康保证或设备采样冻结检测。
+
+无硬件测试覆盖8类报文、2,048种长度、20,000随机帧，以及30个HAL替身场景，包括
+无设备空收、重启软/硬件残留、启动期间新帧保留、通知失败、启动取帧失败和开中断即故障。
+服务测试另覆盖故障交错、逐项新鲜度、停止门禁与generation回绕。
+下一步接入真实IMU，核对接线/终端电阻、波特率、CAN帧、四元数方向、设备时间与安装轴向。
 
 协议依据：[厂家标准CAN字段表](https://doc.fdisystems.cn/developers/02-fdilink/FDI_Standard_Can_Link.html)、
 [厂家字节序说明](https://doc.fdisystems.cn/developers/02-fdilink/02-data-types.html)。
-当前官网下载CAN SDK仍为0xFC…0xFD分包例程，不含本标准报文解析器；此实现按官方字段表适配，
-不冒称直接调用了匹配SDK。0x288时间/状态的Factor待厂家或实帧确认，因此保留原始值。
+官网下载CAN SDK仍为0xFC…0xFD分包示例，与此标准报文不同；本解析器按厂家字段表适配，
+不冒称直接调用匹配SDK。0x288时间/状态Factor待厂家或实帧确认，因此保留原始值。
 
 
-### FDCAN2初始化/启停接口（代码已写入，未在启动流程调用）
+### ROS2只读遥测线协议（版本1）
 
-- `BspImuCan_Init()`：核对共享时钟、CAN1状态和实际RAM范围后，配置PB5 RX/PB6 TX（AF9）、经典CAN 1Mbps、8个ID白名单和32项RX FIFO0。只配置不启动；运行中重复Init拒绝，停止且配置完成时重复Init不清缓存。
-- `BspImuCan_Start()`：显式启动本路控制器；不发送应用命令。当前中断/队列已连接，主循环消费尚未接入，通知/NVIC保持关闭，不能把Start成功当成已能持续接收并更新IMU反馈。
-- `BspImuCan_Stop()`：关闭本路通知/NVIC并停止CAN2，不关闭共享时钟、不停CAN1、不清软件反馈；任一步失败均返回false。
+帧头 `B5 5B`，字节2为类型、3为序号，全部多字节字段小端；末尾为现有CRC16-Modbus。
+新增两个只上传类型，不加入STM32入站命令长度表，不接受主机伪装成命令下发。
 
-当前实现前提：CAN1已完成最终初始化，共享FDCAN时钟已开启、核时钟80MHz、CCU无额外分频。
-1Mbps计算为80MHz/(1×(1+59+20))，采样点75%；不满足时拒绝配置，不改PLL/RCC或电机波特率。
-CAN2的RAM为[512,648)个32位字（从SRAMCAN_BASE起算），当前CAN1为[0,200)字；
-代码按CAN1实际msgRam范围检查重叠。FIFO仅32项，未取帧时会填满并丢新帧；本阶段Start仅供后续分步启停验证。
-接收IRQ优先级预设3，低于当前CAN1的0；本轮已增加ISR入口，但没有EnableIRQ/ActivateNotification调用。
-没有TX缓冲，不提供应用发送；普通CAN模式的硬件ACK不等于主动发送查询。
-PB5/PB6必须通过实际板级收发器接IMU CAN_H/CAN_L；不臆造收发器STB/EN引脚或改公共电源。
+`0x68` 数据帧共42B：
 
-失败清理只操作本路HAL句柄和PB5/PB6；清理为尽力而为，错误返回不得当作硬件验收或故障已恢复。
-MSP未修改；唯一HAL回调增加CAN2分支，CAN1原分支保留。旧CAN1的MSP DeInit会关闭共享时钟，
-后续若要重配CAN1，必须先停CAN2并单独核对恢复顺序，不能声称可任意热重配。
-BSP因ISR/回调引用已加入User/CMakeLists.txt，但main没有调用，通知/NVIC未启用；纯解析器仍排除。
-主机测试验证的是配置与调用顺序，不替代实机波特率、接线、终端电阻、FIFO和停止响应验收。
+| 字节 | 类型 | 含义 |
+| --- | --- | --- |
+| 4/5/6/7 | u8×4 | 版本1、数据项索引、flags、保留0 |
+| 8～11 | u32 | CAN接收generation |
+| 12～15 | u32 | UART实际准备发送时HAL tick，ms |
+| 16～19 | u32 | 该项原CAN接收HAL tick，ms |
+| 20～23 | u32 | 该项update_count |
+| 24～39 | 16B | 下表数据区，未用字节填0 |
+| 40～41 | u16 | 前40B的CRC |
 
+| 索引/received_mask位 | 数据区 |
+| --- | --- |
+| 0 四元数 | f32×4，厂家Q0..Q3 |
+| 1 欧拉角 | f32×3，rad |
+| 2 角速度 | f32×3，rad/s |
+| 3 加速度 | f32×3，m/s² |
+| 4 姿态INFO | +0原始u32时间 |
+| 5 IMU_INFO | +0原始u32时间、+4原始u16状态、+8 f32温度℃ |
+| 6 姿态精度 | f32×3，rad，不是方差 |
+| 7 STATUS01 | +0原始u32时间、+4 GENERAL u16、+6 CLOCK u16 |
 
-### CAN2接收中断与原始队列（已写入，未自动启用）
+`0x69` 状态帧共46B：字节4=版本1、5=flags、6～7=0；从字节8依次为9个u32：
+generation、发送快照tick、收到过的数据项mask、CAN正常入队数、软件队列溢出次数、
+硬件FIFO丢失事件次数、HAL读取错误次数、最后HAL错误、最后错误状态；字节44～45为CRC。
+flags位0=软件服务初始化、1=CAN配置完成、2=运行中、3=CAN故障、4=服务故障；正常启动为7。
+这些是接收链路状态，不代表设备算法已经收敛或车辆可以闭环。
 
-链路：FDCAN2_IT0/IT1_IRQHandler → BspImuCan_IrqHandler → HAL_FDCAN_IRQHandler →
-唯一HAL_FDCAN_RxFifo0Callback的CAN2分支 → BspImuCan_OnRxFifo0 → 64帧原始队列。
-CAN2句柄仍在BSP私有；CAN1接收分支保持原调用。优先级仍为3，未开放NVIC/通知。
+主循环每20ms尝试上传各项新数据，最多50Hz/项；每100ms发送状态，无IMU也发状态，mask=0。
+IMU数据使用原有低优先遥测队列，为ACK保留的4个槽位及优先应答顺序保留。
+队列满不会标记该项已发送；下一轮尝试当前最新缓存。无新数据不重复伪造新样本。
+实际UART发送前重新写快照tick和接收flags，再算CRC，保留原CAN时间，计入等待时间。
+旧generation排队帧丢弃，不能跨重启回放旧姿态；此处理只在主循环执行，不在UART ISR读取服务。
 
-ISR每次最多取32帧；HAL取帧使用64B临时区，校验标准/经典/数据帧、ID范围、DLC后，
-只复制最多8B到ImuCan_Frame，不猜HAL DLC编码。各ID精确长度和数值含义留给主循环解析。
-每帧携带HAL_GetTick本机取帧时间，不是IMU采样或硬件到达时间。队列满时丢新帧并继续排空硬件FIFO。
-达到预算仍非空则软件置pending；下一次即使没有新消息标志，也会补取FIFO，不必等待下一帧。
-
-队列64槽全部可用，head/tail为uint32自然回绕计数。入队、Pop和诊断快照使用保存/恢复PRIMASK的短临界区，
-不是只给索引加volatile；先前关闭的中断不会因退出临界区被误开启。只允许单一主循环消费者。
-中断里不调用解析器，不打印/延时，不做HAL Stop/DeInit或电机控制。
-
-HAL取帧失败、bus-off、通用HAL错误会锁存faulted并屏蔽本路通知/NVIC，不修改CCCR自动恢复。
-CAN1保留原bus-off恢复行为，CAN2在共享回调中提前返回，不进入旧恢复逻辑。
-warning/passive等状态先记录，bus-off才锁存；停止和通知关闭失败均如实返回/统计。
-faulted后Start拒绝，需先Stop，再显式Init清除队列/统计/锁存；Stop本身不清旧队列或刷新时间。
-硬件FIFO满/丢帧记录的是事件次数，标志可能合并，不能冒称精确丢失帧数。
-
-BspImuCan_PopFrame和GetRxDiagnostics已提供供测试和后续主循环使用，但本轮不在main调用，
-不更新ImuCan_Feedback。故障/停止后仍可出队旧帧，调用者须结合故障和原时间判定，不能当新鲜姿态使用。
-Start仍不开放接收：下步接消费者及启动/重启时的残留帧处理，再显式启用通知/NVIC；本轮未烧录/未完成实帧验证。
+RDK唯一串口driver将其转为 `/duct_robot/telemetry/imu`（原始字段、逐项时间/年龄、状态），
+hardware导出 `chassis_imu` 22项只读状态，由ros2_control `imu_broadcaster` 发布 `/imu/data`。
+四元数/角速度/加速度全部新鲜且接收无故障才发布标准消息；无设备、缺项或过期时不发零姿态。
+精确接收/发布时间、NED/ENU、安装转换、协方差及启动参数见配套ROS工程各包README。
+原始数据不扣重力、不自动清航向；新增显式原地定角动作，数据上传与控制分层。
+固定角度入口 `Robot_RotateRelativeDeg(context, angle_deg, max_omega_rad_s)` 已接通：
+角度[-180,180]度且非0，正值绕车体+Z右手方向，速度上限0.05～0.5rad/s。
+要求新鲜IMU和底盘停稳，取得底盘域后返回ACCEPTED；实际到位须查询操作终态。
+`control/imu_rotation.c/.h` 为纯四元数增量/陀螺仪PD计算；`app/robot.c` 管理来源、动作、心跳和电机。
+`config/imu_rotation_config.h` 提供IMU输出坐标内的贴壁法向、执行方向及KP/KD；缺省轴向不代表实物已标定。
+6A帧14B（f32角度deg、f32最大角速度rad/s），6B帧6B（无payload、优先停止）；
+两者沿用7F ACK、5F操作关联、5C/5D查询，不修改原来的轮速协议。
+旋转期间普通ROS零轮速不覆盖动作、不续任务心跳，非零轮速BUSY；遥控可抢占取消，停止始终可用。
+只有显式5E(CHASSIS)续任务：300ms丢失、100ms样本过期、CAN generation变化、姿态跳变、
+明显偏轴、卡滞或总期限120s均退出停车。到位须角误差≤1°、法向角速度≤0.03rad/s持续300ms，
+再等待起停时间之后的新鲜轮速停稳；无测量不报告成功。无IMU不回退到旧编码器或按时间转动。
+ROS控制器申领轮子资源并与diff_drive互斥，默认inactive；使用及切换步骤见ROS bringup README。
+本次验证包含真实C编码器输出→C++串口解析，以及PTY→真实ROS进程链路，无实物验收。

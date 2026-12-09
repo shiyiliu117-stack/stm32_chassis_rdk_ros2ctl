@@ -29,7 +29,7 @@ typedef enum {
     CONTROL_DOMAIN_CHASSIS = 0U,  /*!< 底盘两轮/四轮行走电机 */
     CONTROL_DOMAIN_PROBE,         /*!< 探头直流电机1、2 */
     CONTROL_DOMAIN_SCAN,          /*!< 扫查电机 */
-    CONTROL_DOMAIN_AUX_AXES,      /*!< MD2202 升降和推杆 */
+    CONTROL_DOMAIN_AUX_AXES,      /*!< YDMTMCA 辅助轴 M1/M2 */
     CONTROL_DOMAIN_PULSE,         /*!< 虚拟轴输出 */
     CONTROL_DOMAIN_SERVO,         /*!< 两路舵机 */
     CONTROL_DOMAIN_COUNT

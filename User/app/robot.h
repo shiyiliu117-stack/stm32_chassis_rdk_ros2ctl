@@ -81,7 +81,7 @@ typedef struct {
 typedef struct {
     bool valid;                  /* 位置反馈有效；下列字段另有独立有效位 */
     uint32_t sample_tick_ms;      /**< 收到/采集本次有效样本的本机毫秒时间，非查询时刻。 */
-    int32_t position_pulse;       /* MD2202 为驱动器脉冲计数，不证明机构真实位移 */
+    int32_t position_pulse;       /* YDMTMCA 为驱动器脉冲计数，不证明机构真实位移 */
     bool home_valid, motion_valid, error_valid, limit_valid; /**< 各字段是否有可用依据。 */
     bool homed, moving, limit_active; /**< 依次为已建立原点、正在运动、限位触发。 */
     uint32_t error_code;          /**< 设备原始故障码；error_valid=false 时不可解释。 */
@@ -132,12 +132,25 @@ bool Robot_CommandAllowedFor(VehicleModule module, RobotSource source);
 /** v=m/s、w=rad/s，运动学由现有 chassis 实现；enable=true 可显式尝试首次激活。 */
 RobotResult Robot_SetChassisTwist(const RobotCommandContext *context,
                                 float v_m_s, float w_rad_s, bool enable);
+/**
+ * @brief 基于IMU反馈的原地相对定角旋转，非阻塞，须在主循环调用。
+ * @param angle_deg 相对开始姿态的角度，单位度，[-180,180]且非0。
+ *        正值绕车体+Z（贴壁法向）右手方向；不使用世界Euler yaw直接相减。
+ * @param max_omega_rad_s 旋转角速度上限，范围0.05..0.5rad/s。
+ * @return ACCEPTED仅表示开始；通过Robot_GetOperation查询同来源/请求号的终态。
+ *         缺少新鲜IMU、底盘未停稳、遥控占权或安全故障时拒绝，不回退到编码器估算。
+ * @note ROS任务须每100ms显式Robot_Heartbeat(CHASSIS)，300ms未续期则失败停车。
+ *       Robot_Stop/遥控接管/急停可取消；普通零轮速不覆盖旋转、也不续旋转心跳。
+ *       完成须同时满足IMU角度/角速度持续停稳及新鲜轮速停稳，不以ACK代表到位。
+ */
+RobotResult Robot_RotateRelativeDeg(const RobotCommandContext *context,
+                                  float angle_deg, float max_omega_rad_s);
 /** 装配标定数据不能由“计数设零”推导。reference_verified 仅用于辅助轴的外部参考确认，
  * 不会修改反馈 homed；扫描轴必须仍有驱动实际回零证据。仅内部来源、未激活且静止时配置。 */
 typedef struct {
     int32_t minimum_pulse, maximum_pulse;
     bool reference_verified;
-    bool home_limit_verified; /**< 本次启动已人工确认 MD2202 零端限位接线/参数；默认 false。 */
+    bool home_limit_verified; /**< 本次启动已人工确认 YDMTMCA 零端限位接线/参数；默认 false。 */
 } RobotAxisCalibration;
 RobotResult Robot_ConfigureAxisCalibration(const RobotCommandContext *context,
     VehicleModule module, uint8_t axis_id, const RobotAxisCalibration *calibration);
@@ -221,37 +234,20 @@ RobotResult Robot_ScanClearAlarm(const RobotCommandContext *context);
 /** @brief 读取扫查电机最近状态缓存；缺失/过期样本不得作为扫描完成依据。 */
 RobotResult Robot_GetScanFeedback(RobotAxisFeedback *feedback);
 
-/* axis_id: 1=MD2202 升降，2=MD2202 推杆。
- * 手册第9页说位置最大速度是脉冲频率，第19/22页寄存器表却标 rad/s；
- * 暂保留 raw (0..100000)，不能擅自换算 SI。绝对位置须 >=0 且不超过配置行程，
- * 相对位置为有符号 pulse；两种位置动作均需先确认限位配置/有效参考点。
- * 对应串口已接入0x50绝对定位、0x65相对定位、0x56速度及0x58回零。 */
-/*
- * MD2202 接入核对，依据 LK-MD2202 使用说明 V2.0 第7～10、18～24页：
- * - 速度模式M1/M2为0x001C/0x003C起始的32位寄存器；位置模式最大速度为0x001E/0x003E。
- * - 相对脉冲0x0020/0x0040，绝对位置0x0022/0x0042，停止0x0024/0x0044，回零0x0025/0x0045。
- * - 限位状态0x0026/0x0046，运行状态0x0027/0x0047（0停、1正、2反），位置0x0028/0x0048。
- * - 32位量先高寄存器再低寄存器，每寄存器高字节在前，Modbus CRC低字节在前。
- * - 位置动作前须完成限位/行程配置并建立参考点；不在Init自动执行堵转寻零。
- * - 无独立enable寄存器；运行电流档8表示H桥关断，停止保持电流另有配置，不能伪造使能成功。
- * - 出厂地址1/9600；工程要求MD2202地址2/115200，与DMTP地址1区分。0x0051=7对应115200。
- *   地址/波特率须在接入共用总线前确认，禁止不辨设备地广播修改。
- * - 第8页脉冲角度为步距角/细分数，第20/22页备注却写乘细分数；不能照搬后者计算位移。
- *   最大速度单位冲突也仍待厂商/工装实测确认；不要在此阶段擅自改变Humble旧报文字段单位。
+/** @brief YDMTMCA 绝对定位。轴 1/2 分别对应 M1/M2，pulse 为非负驱动器计数。
+ * speed_raw 为电机角速度（rad/s）；0 使用标定的默认速度。定位前须建立有效参考点。
  */
-/** @brief 辅助轴绝对定位；axis_id=1/2，pulse>=0，speed_raw 为位置模式最大速度原值。 */
 RobotResult Robot_AuxMoveAbsolute(const RobotCommandContext *context, uint8_t axis_id,
                                  int32_t pulse, uint32_t speed_raw);
 /** @brief 辅助轴相对移动；有符号增量叠加当前位置后仍须检查行程和整数溢出。 */
 RobotResult Robot_AuxMoveRelative(const RobotCommandContext *context, uint8_t axis_id,
                                  int32_t delta_pulse, uint32_t speed_raw);
-/* 手册第7页明确速度模式使用脉冲频率；寄存器范围 ±100000。
- * 0走优先停止路径。非零值需标定行程与实际参考，运行中按轴监视新意图/反馈年龄。
- * 软件提前停车距离包含反馈年龄、总线排队/超时/隔离和保守执行余量；不是实测
- * 机械制动模型，也不替代实体限位。现场须确认实测停车距离满足该余量。 */
+/** @brief 保留原串口接口。0 请求停止，YDMTMCA 对非零连续速度返回 UNSUPPORTED。 */
 RobotResult Robot_AuxSetVelocityPulseHz(const RobotCommandContext *context,
                                       uint8_t axis_id, int32_t signed_pulse_hz);
 /* 显式复位/寻零请求，不在 Init 自动触发；不能只凭 position==0 宣告回零成功。 */
+RobotResult Robot_AuxConfigureSpeed(const RobotCommandContext *context, uint8_t axis_id, uint16_t speed_pps);
+uint16_t Robot_GetAuxConfiguredSpeed(uint8_t axis_id);
 RobotResult Robot_AuxHome(const RobotCommandContext *context, uint8_t axis_id);
 /** @brief 读取指定辅助轴的位置计数、限位、运动缓存；未提供的故障/原点字段保持无效。 */
 RobotResult Robot_GetAuxFeedback(uint8_t axis_id, RobotAxisFeedback *feedback);
@@ -280,8 +276,7 @@ RobotResult Robot_ServoSetAngle(const RobotCommandContext *context,
  * 不活跃/故障时仍须允许安全停止；拒绝混入未知模块位的 mask。 */
 RobotResult Robot_Stop(const RobotCommandContext *context,
                       VehicleModuleMask modules, bool emergency);
-/* MD2202 位置模式无论 emergency 值如何都必须写 stop=1；速度模式才允许 0 减速停。
- * 模式未知时不得写 0 假定停止成功；停止不等于关闭 H 桥或取消保持电流。 */
+/** @brief 优先停止指定 YDMTMCA 轴，保持电流由驱动器负责。 */
 RobotResult Robot_AuxStop(const RobotCommandContext *context, uint8_t axis_id, bool emergency);
 /* 用 source+request_id 查询，来源间不互相覆盖。历史淘汰返回 UNKNOWN，不能伪成功。 */
 RobotResult Robot_GetOperation(RobotSource source, uint32_t request_id, RobotOperation *operation);

@@ -32,6 +32,7 @@ uint8_t Ros2Protocol_CommandFieldsValid(const Ros2ProtocolFrame *f)
             return (Ros2Protocol_ReadU32(f->payload) & ~UINT32_C(0x3FF)) == 0U;
         case ROS2_CMD_SERVO_STOP:
         case ROS2_CMD_SERVO_QUERY: return f->payload[0] == 1U || f->payload[0] == 2U;
+        case ROS2_CMD_AUX_SPEED_CONFIG:
         case ROS2_CMD_AUX_MOVE_RELATIVE: return f->payload[0] == 1U || f->payload[0] == 2U;
         case ROS2_CMD_AXIS_DETAIL_QUERY: return f->payload[0] <= 2U;
         /* 虚拟轴尚不支持：保留解码并交由分发器明确回复UNSUPPORTED。 */
@@ -74,8 +75,11 @@ uint8_t Ros2Protocol_ShouldTagRequest(uint8_t command, uint8_t ack,
         case ROS2_CMD_AUX_VELOCITY:
         case ROS2_CMD_SCAN_HOME:
         case ROS2_CMD_AUX_HOME:
+        case ROS2_CMD_AUX_SPEED_CONFIG:
         case ROS2_CMD_SERVO_ANGLE:
-        case ROS2_CMD_SERVO_STOP: return 1U;
+        case ROS2_CMD_SERVO_STOP:
+        case ROS2_CMD_CHASSIS_ROTATE:
+        case ROS2_CMD_CHASSIS_ROTATE_STOP: return 1U;
         default: return 0U;
     }
 }
@@ -85,6 +89,8 @@ static uint16_t Ros2Protocol_CommandScope(const Ros2ProtocolFrame *f)
 {
     switch (f->command) {
         case ROS2_CMD_SET_TRACK_SPEED:
+        case ROS2_CMD_CHASSIS_ROTATE:
+        case ROS2_CMD_CHASSIS_ROTATE_STOP:
         case ROS2_CMD_SET_WHEEL_SPEED: return 1U;
         case ROS2_CMD_SET_PROBE_DUTY: return 2U;
         case ROS2_CMD_SCAN_SET_PROFILE:
@@ -100,6 +106,7 @@ static uint16_t Ros2Protocol_CommandScope(const Ros2ProtocolFrame *f)
         case ROS2_CMD_AUX_ENABLE:
         case ROS2_CMD_AUX_VELOCITY:
         case ROS2_CMD_AUX_HOME:
+        case ROS2_CMD_AUX_SPEED_CONFIG:
             return f->payload[0] == 1U ? 8U : (f->payload[0] == 2U ? 16U : 0U);
         case ROS2_CMD_SERVO_ANGLE:
         case ROS2_CMD_SERVO_STOP:
@@ -115,6 +122,7 @@ uint8_t Ros2Protocol_IsPriorityStop(const Ros2ProtocolFrame *f)
         case ROS2_CMD_SET_TRACK_SPEED: return (f->payload[8] & 2U) != 0U;
         case ROS2_CMD_SET_WHEEL_SPEED: return (f->payload[16] & 2U) != 0U;
         case ROS2_CMD_SCAN_STOP: return f->payload[0] <= 1U;
+        case ROS2_CMD_CHASSIS_ROTATE_STOP:
         case ROS2_CMD_SERVO_STOP: return 1U;
         case ROS2_CMD_AUX_STOP:
             return (f->payload[0] == 1U || f->payload[0] == 2U) && f->payload[1] <= 1U;
@@ -359,6 +367,7 @@ uint8_t Ros2Protocol_GetFrameLength(uint8_t command)
         case ROS2_CMD_SET_PROBE_DUTY:      return 10U;
         /* B5 5B | 0x3A | seq | sync_id u16 | CRC16。 */
         case ROS2_CMD_TIME_SYNC_REQUEST:   return 8U;
+        case ROS2_CMD_CHASSIS_ROTATE:
         case ROS2_CMD_SCAN_SET_PROFILE: return 14U;
         case ROS2_CMD_SCAN_MOVE_ABSOLUTE:
         case ROS2_CMD_SCAN_SET_COUNTER: return 10U;
@@ -376,12 +385,14 @@ uint8_t Ros2Protocol_GetFrameLength(uint8_t command)
         case ROS2_CMD_SCAN_HOME:
         case ROS2_CMD_CLEAR_FAULT:
         case ROS2_CMD_RESET_EMERGENCY:
+        case ROS2_CMD_CHASSIS_ROTATE_STOP:
         case ROS2_CMD_CAPABILITIES: return 6U;
         case ROS2_CMD_PULSE_START: return 17U;
         case ROS2_CMD_AUX_MOVE_ABSOLUTE:
         case ROS2_CMD_AUX_MOVE_RELATIVE: return 15U;
         case ROS2_CMD_AUX_STOP:
         case ROS2_CMD_AUX_ENABLE: return 8U;
+        case ROS2_CMD_AUX_SPEED_CONFIG: return 9U;
         case ROS2_CMD_AUX_VELOCITY:
         case ROS2_CMD_SERVO_ANGLE: return 11U;
         case ROS2_CMD_OPERATION_QUERY:

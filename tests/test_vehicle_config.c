@@ -36,9 +36,10 @@ static void test_module_combinations(void)
                     enabled |= VEHICLE_MODULE_BIT(options[i]);
             }
             c.scan_node_id = 1U;
-            c.md2202_node_id = 2U;
+            c.ydmt_node_id[0] = 2U;
+            c.ydmt_node_id[1] = 3U;
             VehicleConfigResult result = VehicleConfig_SetModules(&c, enabled, enabled);
-            if ((enabled & (MOD(SCAN) | MOD(AUX_AXES))) != 0U &&
+            if ((enabled & MOD(SCAN)) != 0U &&
                 (enabled & MOD(RS485)) == 0U) {
                 assert(result == VEHICLE_CONFIG_MISSING_DEPENDENCY);
             } else if ((enabled & (MOD(PULSE) | MOD(SERVO))) == (MOD(PULSE) | MOD(SERVO))) {
@@ -110,18 +111,18 @@ int main(void)
     assert(VehicleConfig_CheckBoot(&c, VEHICLE_MODULES_RDK_CURRENT) == VEHICLE_CONFIG_DRIVER_MISSING);
     assert(VehicleConfig_CheckBoot(&c, VEHICLE_MODULES_ALL) == VEHICLE_CONFIG_OK);
     /* 8. 同一总线站号必须唯一；禁止广播0和超出工程范围的地址。 */
-    c.md2202_node_id = c.scan_node_id;
+    c.ydmt_node_id[0] = c.ydmt_node_id[1];
     assert(VehicleConfig_Validate(&c) == VEHICLE_CONFIG_INVALID_ADDRESS);
-    c.md2202_node_id = 2;
+    c.ydmt_node_id[0] = 2;
     c.scan_node_id = 0;
     assert(VehicleConfig_Validate(&c) == VEHICLE_CONFIG_INVALID_ADDRESS);
     c.scan_node_id = 248;
     assert(VehicleConfig_Validate(&c) == VEHICLE_CONFIG_INVALID_ADDRESS);
     c = *four;
     c.review_required = false;
-    c.md2202_node_id = 3U;
+    c.ydmt_node_id[0] = c.scan_node_id;
     assert(VehicleConfig_Validate(&c) == VEHICLE_CONFIG_OK);
-    assert(VehicleConfig_CheckBoot(&c, VEHICLE_MODULES_COMPILED) == VEHICLE_CONFIG_INVALID_ADDRESS);
+    assert(VehicleConfig_CheckBoot(&c, VEHICLE_MODULES_COMPILED) == VEHICLE_CONFIG_OK);
     /* 9. 必需执行轴的总线也必须是必需项，不能因依赖未就绪而“降级激活”。 */
     c = *four;
     c.required_modules &= ~MOD(RS485);
@@ -178,7 +179,7 @@ int main(void)
     assert(VehicleConfig_GetBoot(NULL) == VEHICLE_CONFIG_INVALID_ARGUMENT);
     assert(VehicleConfig_GetBoot(&c) == VEHICLE_CONFIG_OK);
     assert(c.chassis.wheel_radius_m == tracked->chassis.wheel_radius_m);
-    assert(c.scan_node_id == 1U && c.md2202_node_id == 2U);
+    assert(c.scan_node_id == 1U && c.ydmt_node_id[0] == 2U && c.ydmt_node_id[1] == 3U);
     puts("vehicle_config: all assertions passed (no hardware IO)");
     return 0;
 }

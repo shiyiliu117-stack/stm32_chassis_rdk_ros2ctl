@@ -11,6 +11,7 @@ typedef struct {
     uint32_t gState, RxState;
 } UART_HandleTypeDef;
 typedef enum { HAL_OK, HAL_ERROR, HAL_BUSY } HAL_StatusTypeDef;
+typedef void GPIO_TypeDef;
 typedef enum { GPIO_PIN_RESET, GPIO_PIN_SET } GPIO_PinState;
 #define USART3 ((void *)(uintptr_t)3U)
 #define UART_WORDLENGTH_8B 8U

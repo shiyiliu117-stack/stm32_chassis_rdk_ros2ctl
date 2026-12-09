@@ -15,7 +15,7 @@
 
 /* 仅用于本文件静态表，避免反复书写模块枚举全名；参数必须是枚举后缀。 */
 #define MOD(name) VEHICLE_MODULE_BIT(VEHICLE_MODULE_##name)
-/* 四电机车当前默认未装 TB6612/舵机，不限制后续添加；两种设备共享 RS485 服务。 */
+/* 四电机车当前默认未装 TB6612/舵机，不限制后续添加；扫查和辅助轴使用独立的 RS485 总线。 */
 #define DUCT_MODULES (VEHICLE_MODULES_CORE | MOD(RS485) | MOD(SCAN) | \
                      MOD(AUX_AXES))
 
@@ -41,12 +41,12 @@
 static const VehicleConfig profiles[VEHICLE_PROFILE_COUNT] = {
     {VEHICLE_PROFILE_RDK_TRACKED, "rdk_tracked", false,
      VEHICLE_MODULES_RDK_CURRENT, VEHICLE_MODULES_RDK_CURRENT,
-     TRACKED_CHASSIS, 0U, 0U},
+     TRACKED_CHASSIS, 0U, {2U, 3U}},
     /* 四电机默认启用扫查/升降；用户于本轮要求虚拟轴暂缓，不加入装配。
      * 两电机车的舵机暂不用，不加入启用位图；新舵机接线与虚拟轴冲突。
      * 模块组合确认不表示附件驱动已迁移或实车联调完成。 */
     {VEHICLE_PROFILE_DUCT_FOUR_WHEEL, "duct_four_wheel", false,
-     DUCT_MODULES, DUCT_MODULES, FOUR_WHEEL_CHASSIS, 1U, 2U}
+     DUCT_MODULES, DUCT_MODULES, FOUR_WHEEL_CHASSIS, 1U, {2U, 3U}}
 };
 
 /*
@@ -70,11 +70,11 @@ static const VehicleModuleHardware hardware[VEHICLE_MODULE_COUNT] = {
         MOD(POWER), "M1 PA2 TIM2_CH3 PC11/PC10; M2 PA0 TIM2_CH1 PE1/PE0"},
     [VEHICLE_MODULE_RS485] = {"rs485", VEHICLE_RESOURCE_USART3_PD8_PD9_PB14,
         0U, "USART3 PD8 TX / PD9 RX; PB14 DE; 115200 8N1"},
-    /* 设备通过依赖共享总线，不各自独占 UART3；事务互斥由总线调度实现。 */
+    /* DMTP 通过 RS485 模块访问 USART3。 */
     [VEHICLE_MODULE_SCAN] = {"scan", 0U, MOD(POWER) | MOD(RS485),
         "DMTP node 1; home switch on driver X1"},
-    [VEHICLE_MODULE_AUX_AXES] = {"aux_axes", 0U, MOD(POWER) | MOD(RS485),
-        "MD2202 node 2; axis 1 lift / axis 2 pushrod"},
+    [VEHICLE_MODULE_AUX_AXES] = {"aux_axes", VEHICLE_RESOURCE_USART2_PD4_PD5_PD6, MOD(POWER),
+        "YDMTMCA USART2 PD5 TX / PD6 RX; PD4 DE; M1 node 2 / M2 node 3; 115200 8N1"},
     [VEHICLE_MODULE_PULSE] = {"pulse", VEHICLE_RESOURCE_TIM1_PE13_PE9,
         0U, "PE13 TIM1_CH3; PE9 DIR; TIM1_UP IRQ"},
     [VEHICLE_MODULE_SERVO] = {"servo", VEHICLE_RESOURCE_TIM1_PE13_PE9,
@@ -92,7 +92,8 @@ VehicleConfigResult VehicleConfig_GetBoot(VehicleConfig *config)
     config->modules = ROBOT_BOOT_MODULES;
     config->required_modules = ROBOT_BOOT_REQUIRED_MODULES;
     config->scan_node_id = ROBOT_BOOT_SCAN_NODE_ID;
-    config->md2202_node_id = ROBOT_BOOT_LIFT_NODE_ID;
+    config->ydmt_node_id[0] = ROBOT_BOOT_YDMT_M1_NODE_ID;
+    config->ydmt_node_id[1] = ROBOT_BOOT_YDMT_M2_NODE_ID;
     config->review_required = ROBOT_BOOT_CONFIGURATION_CONFIRMED == 0U;
     return VehicleConfig_CheckBoot(config, VEHICLE_MODULES_COMPILED);
 }
@@ -206,15 +207,14 @@ VehicleConfigResult VehicleConfig_Validate(const VehicleConfig *config)
     if (!valid_chassis(&config->chassis)) return VEHICLE_CONFIG_INVALID_CHASSIS;
     /*
      * 5. 仅检查启用的附件地址，未装设备可保留 0 占位。
-     * 工程统一限制 1..247；MD2202 手册更宽的范围不是本配置允许范围。
-     * 两设备共享 UART3 时站号不得相同，否则同一请求可能引起应答冲突。
+     * 同一条 USART2 总线上的 M1、M2 必须使用不同站号。
      */
     if (((config->modules & MOD(SCAN)) != 0U &&
          (config->scan_node_id == 0U || config->scan_node_id > 247U)) ||
         ((config->modules & MOD(AUX_AXES)) != 0U &&
-         (config->md2202_node_id == 0U || config->md2202_node_id > 247U)) ||
-        ((config->modules & (MOD(SCAN) | MOD(AUX_AXES))) == (MOD(SCAN) | MOD(AUX_AXES)) &&
-         config->scan_node_id == config->md2202_node_id))
+         (config->ydmt_node_id[0] == 0U || config->ydmt_node_id[0] > 247U ||
+          config->ydmt_node_id[1] == 0U || config->ydmt_node_id[1] > 247U ||
+          config->ydmt_node_id[0] == config->ydmt_node_id[1])))
         return VEHICLE_CONFIG_INVALID_ADDRESS;
     return VEHICLE_CONFIG_OK;
 }
@@ -231,11 +231,8 @@ VehicleConfigResult VehicleConfig_CheckBoot(const VehicleConfig *config,
     if (config->review_required) return VEHICLE_CONFIG_REVIEW_REQUIRED;
     if ((config->modules & ~compiled_modules) != 0U)
         return VEHICLE_CONFIG_DRIVER_MISSING;
-    /* 当前RS485驱动按源工程为MD2202地址2执行80ms节流。
-     * 通用Validate允许审查未来配置；实际开机必须符合已链接驱动的地址限制，
-     * 避免先通过配置、打开公共电源后才在设备Init处失败。 */
-    if (((config->modules & MOD(AUX_AXES)) != 0U && config->md2202_node_id != 2U) ||
-        ((config->modules & MOD(SCAN)) != 0U && config->scan_node_id == 2U))
+    /* 保留扫查驱动当前支持的地址范围。 */
+    if ((config->modules & MOD(SCAN)) != 0U && config->scan_node_id == 2U)
         return VEHICLE_CONFIG_INVALID_ADDRESS;
     return VEHICLE_CONFIG_OK;
 }

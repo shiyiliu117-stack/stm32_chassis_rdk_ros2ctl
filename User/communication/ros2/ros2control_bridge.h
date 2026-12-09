@@ -7,6 +7,11 @@
 
 #include "main.h"
 #include <stdint.h>
+#ifdef CAN3_RAW_DIAG
+#include "drivers/imu/imu_can.h"
+/** 主循环非阻塞上报；计数跳变表示未连续转发。 */
+void Ros2Control_ReportCan3Raw(const ImuCan_Frame *raw, uint32_t tick, uint32_t count);
+#endif
 
 /**
  * @brief ROS2 控制桥接与协议解析模块头文件
@@ -23,6 +28,13 @@
 
 /** @brief 初始化通信队列/解码器；Robot、权限及安全初始化由 main 统一拥有。 */
 void Ros2Control_Init(void);
+
+#ifndef CAN3_RAW_DIAG
+#include "app/imu_service.h"
+/** 主循环将本次采样的两条遥测一起入队，已满返回 false。 */
+bool Ros2Control_BufferImuSample(ImuCan_DataItem first, ImuCan_DataItem second,
+    const ImuCan_Feedback *feedback, const ImuService_Diagnostics *diagnostics);
+#endif
 
 /** @brief 通过 Robot 分发命令并发送反馈；Robot_Task 负责租约/动作超时。 */
 void Ros2Control_Task(void);

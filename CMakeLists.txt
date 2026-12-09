@@ -34,6 +34,14 @@ enable_language(C ASM)
 
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME})
+option(ROBOT_BUILD_DUCT "四轮涵道底盘、扫描轴和 YDMTMCA 辅助轴" OFF)
+if(ROBOT_BUILD_DUCT)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE ROBOT_BUILD_DUCT=1)
+endif()
+option(CAN3_RAW_DIAG "CAN3 全收经典数据帧并通过 USART1 输出原始采样" OFF)
+if(CAN3_RAW_DIAG)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CAN3_RAW_DIAG=1)
+endif()
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)

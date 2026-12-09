@@ -414,12 +414,15 @@ static void Remote_ForceChannelsNeutral(void)
 }
 
 /**
- * @brief 处理 SBUS 丢帧、接收机 failsafe 或有效帧超时。
+ * @brief 统一处理 SBUS 失联或连续坏帧，按失联前实际控制域隔离影响。
+ * @param fault 本次遥控链路故障原因。
  * @param detail SBUS 标志字；无新帧超时时传 0。
  * @param now 当前 HAL 毫秒 Tick。
  * @note 必须先停止遥控实际拥有的执行器，再释放控制权；顺序不可交换。
+ * 已交还ROS或仅遥控探头时，不因遥控关机产生底盘全局故障；底盘仍由遥控
+ * 占用时保留停车锁，失联不能代替CH11确认。重连仍须连续有效回中帧。
  */
-static void Remote_HandleSignalLoss(uint16_t detail, uint32_t now)
+static void Remote_HandleSignalFault(RobotFaultCode fault, uint16_t detail, uint32_t now)
 {
     if (ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS) == CONTROL_AUTH_REMOTE)
         sbus_lost_remote_domains |= 1U;
@@ -436,7 +439,18 @@ static void Remote_HandleSignalLoss(uint16_t detail, uint32_t now)
     sbus_neutral_frame_count = 0U;
     Remote_ResetReturnConfirmation();
     sbus_invalid_count = 0U;
-    RobotSafety_ReportFault(ROBOT_FAULT_REMOTE_TIMEOUT, detail, now);
+    /* 只在未完成交还的遥控底盘失联时锁住自动控制。
+     * 探头已由Remote_StopAll独立停车；不能用探头失联误停ROS底盘。
+     * 此处不清除任何既有安全故障，连续failsafe也不会伪造交还计数。 */
+    if ((sbus_lost_remote_domains & 1U) != 0U) {
+        RobotSafety_ReportFault(fault, detail, now);
+    }
+}
+
+/** @brief failsafe、丢帧标志与接收超时共用同一域隔离处理。 */
+static void Remote_HandleSignalLoss(uint16_t detail, uint32_t now)
+{
+    Remote_HandleSignalFault(ROBOT_FAULT_REMOTE_TIMEOUT, detail, now);
 }
 
 /** @brief 仅在连续有效且运动通道回中时解除失联后的遥控接管锁。 */
@@ -920,7 +934,7 @@ void Sbus_Remote_Task(void)
 
     /*
      * 先于 CH11 和人工接管逻辑检查超时，禁止最后一帧的 CH5/摇杆值在
-     * 超时临界点再次取得控制权。200ms 内没有有效帧便立即停车并锁住重接管。
+     * 超时临界点再次取得控制权。200ms 内没有有效帧便停止遥控占用域并锁住重接管。
      */
     if ((sbus_remote_online != 0U) &&
         ((now - sbus_last_valid_tick) > SBUS_LOST_TIMEOUT_MS)) {
@@ -1055,7 +1069,7 @@ bool MC6RE_IsTakeoverRequested(void)
 * @param:       void
 * @retval:      void
  * @details:     CH3 控制探头电机 1，CH4 控制探头电机 2；两路均回中停止。
- *               遥控失联或连续坏帧时，Remote_StopAll() 同时停止底盘和探头电机。
+ *               遥控失联或连续坏帧只停止遥控占用的域；未交还的底盘保留安全锁。
 ************************************************************************
 **/
 void MC6RE(void)
@@ -1066,19 +1080,8 @@ void MC6RE(void)
         }
 
         if (sbus_invalid_count >= SBUS_INVALID_FRAME_LIMIT) {
-            if (ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS) == CONTROL_AUTH_REMOTE)
-                sbus_lost_remote_domains |= 1U;
-            if (ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_PROBE) == CONTROL_AUTH_REMOTE)
-                sbus_lost_remote_domains |= 2U;
-            RobotSafety_ReportFault(ROBOT_FAULT_REMOTE_INVALID_FRAME,
-                                    sbus_invalid_count, HAL_GetTick());
-            Remote_StopAll();
-            ControlAuthority_Release(CONTROL_AUTH_REMOTE);
-            ControlAuthority_ReleaseAllDomains(CONTROL_AUTH_REMOTE);
-            sbus_rearm_required = 1U;
-            sbus_neutral_frame_count = 0U;
-            Remote_ResetReturnConfirmation();
-            Remote_ForceChannelsNeutral();
+            Remote_HandleSignalFault(ROBOT_FAULT_REMOTE_INVALID_FRAME,
+                                     sbus_invalid_count, HAL_GetTick());
             return;
         }
 

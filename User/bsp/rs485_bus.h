@@ -60,6 +60,8 @@ typedef struct {
 
 typedef struct {
     UART_HandleTypeDef *uart;
+    GPIO_TypeDef *direction_port;
+    uint16_t direction_pin;
     RS485_BusConfig config;
     RS485_Transport transport;
     RS485_Request *queue[RS485_QUEUE_MAX];
@@ -80,6 +82,10 @@ typedef struct {
 void RS485_Bus_DefaultConfig(RS485_BusConfig *config);
 RS485_Result RS485_Bus_Init(RS485_Bus *bus, UART_HandleTypeDef *uart,
                            const RS485_BusConfig *config, uint32_t now_ms);
+/** 使用板级提供的 DE 引脚；每个 UART 由独立实例调度。 */
+RS485_Result RS485_Bus_InitWithDirection(RS485_Bus *bus, UART_HandleTypeDef *uart,
+                                        GPIO_TypeDef *direction_port, uint16_t direction_pin,
+                                        const RS485_BusConfig *config, uint32_t now_ms);
 RS485_Result RS485_Bus_InitTransport(RS485_Bus *bus, const RS485_Transport *transport,
                                     const RS485_BusConfig *config, uint32_t now_ms);
 RS485_Result RS485_Bus_Submit(RS485_Bus *bus, RS485_Request *request, uint32_t now_ms);

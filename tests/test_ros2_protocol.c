@@ -26,7 +26,7 @@ static void test_stream(void)
         {0x47,6},{0x48,17},{0x49,7},{0x4a,6},
         {0x50,15},{0x51,8},{0x52,8},{0x54,7},{0x56,11},
         {0x57,6},{0x58,7},{0x59,11},{0x5a,6},{0x5c,10},{0x5e,10},
-        {0x60,6},{0x61,6},{0x62,7},{0x63,7},{0x65,15},{0x66,7},
+        {0x60,6},{0x61,6},{0x62,7},{0x63,7},{0x65,15},{0x66,7},{0x6a,14},{0x6b,6},{0x6c,9},
     };
     static const uint8_t rejected[] = {0,0x46,0x4b,0x4c,0x4d,0x4e,0x4f,0x53,
         0x55,0x5b,0x5d,0x5f,0x64,0x67,0x7f,0xff};
@@ -38,6 +38,7 @@ static void test_stream(void)
         assert(Ros2Protocol_GetFrameLength(rejected[i]) == 0U);
     /* 已移除的扩展编号不再解码为运动命令，也不能参与停止队列或操作关联。 */
     for (unsigned command = 0x68; command <= 0x74; ++command) {
+        if (command==0x6a || command==0x6b || command==0x6c) continue; /* 定角、停止和辅助轴调速；68/69仍仅上传。 */
         assert(Ros2Protocol_GetFrameLength((uint8_t)command) == 0U);
         assert(!Ros2Protocol_ShouldTagRequest((uint8_t)command,0,1,0,1));
     }
@@ -62,6 +63,14 @@ static void test_stream(void)
         assert(decoder.state == 0U);
     }
     assert(!Ros2Protocol_DecoderFeed(NULL,0,NULL));
+    /* 定角停止必须清除同域待执行旋转，不能只清轮速却留下延迟的转动请求。 */
+    Ros2ProtocolQueue queue={0};Ros2ProtocolFrame dropped[ROS2_PROTOCOL_RX_DEPTH];uint8_t count;
+    Ros2ProtocolFrame turn=request(ROS2_CMD_CHASSIS_ROTATE,1U,0U);
+    Ros2ProtocolFrame stop=request(ROS2_CMD_CHASSIS_ROTATE_STOP,2U,0U);
+    assert(Ros2Protocol_ShouldTagRequest(turn.command,0,1,0,1));
+    assert(Ros2Protocol_QueuePush(&queue,&turn,dropped,&count));
+    assert(Ros2Protocol_QueuePush(&queue,&stop,dropped,&count) && count==1U);
+    assert(queue.count==1U && queue.frames[0].command==ROS2_CMD_CHASSIS_ROTATE_STOP);
     /* Fixed endian/offset contract for signed velocity and scan profile. */
     uint8_t payload[11] = {0};
     Ros2Protocol_WriteI32(&payload[1],-100000);

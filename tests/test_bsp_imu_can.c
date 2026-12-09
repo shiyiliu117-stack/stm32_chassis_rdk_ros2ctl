@@ -1,16 +1,18 @@
 /** @file test_bsp_imu_can.c
  * @brief 链接真实BSP的无硬件测试；每个场景独立进程，隔离模块静态生命周期。
- * 所有有副作用的替身均断言仅操作FDCAN2/PB5/PB6，不能写入CAN1或发送帧。
+ * 所有有副作用的替身均断言仅操作FDCAN3/PD12/PD13，不能写入CAN1或发送帧。
  */
 #include "bsp/bsp_imu_can.h"
+#include "app/imu_service.h"
+#include <math.h>
 #include "fdcan.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
-FDCAN_GlobalTypeDef test_fdcan1, test_fdcan2;
+FDCAN_GlobalTypeDef test_fdcan1, test_fdcan3;
 TestCcu test_ccu;
-GPIO_TypeDef test_gpio_b;
+GPIO_TypeDef test_gpio_d;
 FDCAN_HandleTypeDef hfdcan1;
 bool test_clock_enabled = true;
 unsigned test_gpio_clock_enables;
@@ -18,12 +20,14 @@ static uint32_t frequency = 80000000U;
 static const char *failure = "";
 static unsigned filter_failure_index;
 static unsigned init_calls, start_calls, stop_calls, deinit_calls, gpio_calls, gpio_deinit_calls;
-static unsigned disable_calls, filter_calls;
+static unsigned disable_calls, filter_calls, enable_calls, activate_calls;
+static bool notifications_active, irq0_enabled, inject_on_start, fault_on_enable;
+static void inject_frame(unsigned value);
 static FDCAN_HandleTypeDef *owned;
 static FDCAN_FilterTypeDef filters[8];
 
 static bool fails(const char *stage) { return strcmp(failure, stage) == 0; }
-static void only_imu(const FDCAN_HandleTypeDef *h) { assert(h != &hfdcan1 && h->Instance == FDCAN2); }
+static void only_imu(const FDCAN_HandleTypeDef *h) { assert(h != &hfdcan1 && h->Instance == FDCAN3); }
 uint32_t HAL_RCCEx_GetPeriphCLKFreq(uint64_t clock) { assert(clock == RCC_PERIPHCLK_FDCAN); return frequency; }
 HAL_FDCAN_StateTypeDef HAL_FDCAN_GetState(const FDCAN_HandleTypeDef *h) { return h->State; }
 HAL_StatusTypeDef HAL_FDCAN_Init(FDCAN_HandleTypeDef *h)
@@ -41,7 +45,9 @@ HAL_StatusTypeDef HAL_FDCAN_Start(FDCAN_HandleTypeDef *h)
 {
     only_imu(h); ++start_calls; assert(h->State==HAL_FDCAN_STATE_READY);
     if (fails("start")) return HAL_ERROR;
-    h->State=HAL_FDCAN_STATE_BUSY; return HAL_OK;
+    h->State=HAL_FDCAN_STATE_BUSY;
+    if (inject_on_start) { inject_frame(3000U); inject_on_start=false; }
+    return HAL_OK;
 }
 HAL_StatusTypeDef HAL_FDCAN_Stop(FDCAN_HandleTypeDef *h)
 {
@@ -61,17 +67,35 @@ HAL_StatusTypeDef HAL_FDCAN_ConfigRxFifoOverwrite(FDCAN_HandleTypeDef *h,uint32_
 HAL_StatusTypeDef HAL_FDCAN_ConfigInterruptLines(FDCAN_HandleTypeDef *h,uint32_t mask,uint32_t line)
 { only_imu(h); assert(mask!=0U && line==FDCAN_INTERRUPT_LINE0); return fails("route")?HAL_ERROR:HAL_OK; }
 HAL_StatusTypeDef HAL_FDCAN_DeactivateNotification(FDCAN_HandleTypeDef *h,uint32_t mask)
-{ only_imu(h); assert(mask!=0U); return fails("notification")?HAL_ERROR:HAL_OK; }
+{
+    only_imu(h); assert(mask!=0U);
+    if (fails("notification")) return HAL_ERROR;
+    notifications_active=false; return HAL_OK;
+}
+HAL_StatusTypeDef HAL_FDCAN_ActivateNotification(FDCAN_HandleTypeDef *h,uint32_t mask,uint32_t indexes)
+{
+    only_imu(h); ++activate_calls;
+    assert(h->State==HAL_FDCAN_STATE_BUSY && mask!=0U && indexes==0U && !irq0_enabled);
+    if (fails("activate")) return HAL_ERROR;
+    notifications_active=true; return HAL_OK;
+}
 void HAL_GPIO_Init(GPIO_TypeDef *port,const GPIO_InitTypeDef *g)
 {
-    assert(port==GPIOB && g->Pin==(GPIO_PIN_5|GPIO_PIN_6)); ++gpio_calls;
-    assert(g->Mode==GPIO_MODE_AF_PP && g->Pull==GPIO_NOPULL && g->Alternate==GPIO_AF9_FDCAN2);
+    assert(port==GPIOD && g->Pin==(GPIO_PIN_12|GPIO_PIN_13)); ++gpio_calls;
+    assert(g->Mode==GPIO_MODE_AF_PP && g->Pull==GPIO_NOPULL && g->Alternate==GPIO_AF5_FDCAN3);
     assert(g->Speed==GPIO_SPEED_FREQ_VERY_HIGH);
 }
 void HAL_GPIO_DeInit(GPIO_TypeDef *port,uint32_t pins)
-{ assert(port==GPIOB && pins==(GPIO_PIN_5|GPIO_PIN_6)); ++gpio_deinit_calls; }
-static void only_imu_irq(IRQn_Type irq) { assert(irq==FDCAN2_IT0_IRQn || irq==FDCAN2_IT1_IRQn); }
-void HAL_NVIC_DisableIRQ(IRQn_Type irq) { only_imu_irq(irq); ++disable_calls; }
+{ assert(port==GPIOD && pins==(GPIO_PIN_12|GPIO_PIN_13)); ++gpio_deinit_calls; }
+static void only_imu_irq(IRQn_Type irq) { assert(irq==FDCAN3_IT0_IRQn || irq==FDCAN3_IT1_IRQn); }
+void HAL_NVIC_DisableIRQ(IRQn_Type irq)
+{ only_imu_irq(irq); ++disable_calls; if (irq==FDCAN3_IT0_IRQn) irq0_enabled=false; }
+void HAL_NVIC_EnableIRQ(IRQn_Type irq)
+{
+    assert(irq==FDCAN3_IT0_IRQn && notifications_active && owned->State==HAL_FDCAN_STATE_BUSY);
+    ++enable_calls; irq0_enabled=true;
+    if (fault_on_enable) BspImuCan_OnErrorStatus(FDCAN_IT_BUS_OFF);
+}
 void HAL_NVIC_ClearPendingIRQ(IRQn_Type irq) { only_imu_irq(irq); }
 void HAL_NVIC_SetPriority(IRQn_Type irq,uint32_t priority,uint32_t sub)
 { only_imu_irq(irq); assert(priority==3U && sub==0U); }
@@ -149,13 +173,16 @@ static void start_stop_failures(void)
 {
     assert(BspImuCan_Init());
     failure="start"; assert(!BspImuCan_Start());
-    failure=""; assert(BspImuCan_Start());
+    assert(!irq0_enabled && !notifications_active && !BspImuCan_Start());
+    failure=""; assert(BspImuCan_Stop()); assert(BspImuCan_Init()); assert(BspImuCan_Start());
+    unsigned stops=stop_calls;
     failure="notification"; assert(!BspImuCan_Stop());
-    assert(stop_calls==1U && owned->State==HAL_FDCAN_STATE_READY);
+    assert(stop_calls==stops+1U && owned->State==HAL_FDCAN_STATE_READY && !irq0_enabled);
     failure=""; assert(BspImuCan_Stop()); assert(BspImuCan_Start());
     failure="stop"; assert(!BspImuCan_Stop()); assert(owned->State==HAL_FDCAN_STATE_ERROR);
     assert(!BspImuCan_Start());
-    failure=""; assert(BspImuCan_Init()); assert(deinit_calls==1U);
+    unsigned deinits=deinit_calls;
+    failure=""; assert(BspImuCan_Init()); assert(deinit_calls==deinits+1U);
     assert(BspImuCan_Start()); assert(BspImuCan_Stop());
 }
 
@@ -175,6 +202,10 @@ static void rx_invalid_frames_and_lengths(void);
 static void rx_read_failure_and_recovery(void);
 static void rx_error_status_and_hal_errors(void);
 static void rx_critical_sections_and_stop_preservation(void);
+static void rx_service_pipeline(void);
+static void startup_without_imu(void);
+static void startup_residuals_and_generation(void);
+static void startup_failure_cases(const char *scenario);
 
 int main(int argc,char **argv)
 {
@@ -190,6 +221,10 @@ int main(int argc,char **argv)
     else if (strcmp(argv[1],"rx_read")==0) rx_read_failure_and_recovery();
     else if (strcmp(argv[1],"rx_errors")==0) rx_error_status_and_hal_errors();
     else if (strcmp(argv[1],"rx_critical")==0) rx_critical_sections_and_stop_preservation();
+    else if (strcmp(argv[1],"rx_service")==0) rx_service_pipeline();
+    else if (strcmp(argv[1],"startup_empty")==0) startup_without_imu();
+    else if (strcmp(argv[1],"startup_residuals")==0) startup_residuals_and_generation();
+    else if (strncmp(argv[1],"startup_",8U)==0) startup_failure_cases(argv[1]);
     else {
         const char *stage=argv[1];
         if (strncmp(stage,"filter",6U)==0) {
@@ -204,18 +239,24 @@ int main(int argc,char **argv)
     return 0;
 }
 
-/* 以下HAL替身只模拟CAN2硬件收帧，不调用解析器或任何电机接口。 */
+/* 以下HAL替身只模拟CAN3硬件收帧，不调用解析器或任何电机接口。 */
 typedef struct { FDCAN_RxHeaderTypeDef header; uint8_t data[64]; } MockRx;
 static MockRx hardware_rx[128];
 static uint32_t hardware_head, hardware_tail, pending_rx_events, test_tick;
 static uint32_t primask, pending_irq_calls, irq_calls, rx_read_calls, rx_failure_at;
 static uint32_t pending_error_status, pending_hal_error;
 
+void Test_ClearFdcanFlags(FDCAN_HandleTypeDef *h,uint32_t flags)
+{
+    only_imu(h); assert(h->State==HAL_FDCAN_STATE_READY && !irq0_enabled);
+    assert((flags & (UINT32_C(3)<<30))==0U); /* 不能清共享CCU时钟校准事件。 */
+    pending_rx_events &= ~flags; pending_error_status &= ~flags; pending_hal_error=0U;
+}
 uint32_t Test_GetPrimask(void) { return primask; }
 void Test_DisableIrq(void) { primask=1U; }
 void Test_RestorePrimask(uint32_t value) { primask=value; }
 void HAL_NVIC_SetPendingIRQ(IRQn_Type irq)
-{ assert(irq==FDCAN2_IT0_IRQn); ++pending_irq_calls; }
+{ assert(irq==FDCAN3_IT0_IRQn); ++pending_irq_calls; }
 uint32_t HAL_GetTick(void) { return test_tick++; }
 uint32_t HAL_FDCAN_GetError(const FDCAN_HandleTypeDef *h) { only_imu(h); return h->ErrorCode; }
 uint32_t HAL_FDCAN_GetRxFifoFillLevel(const FDCAN_HandleTypeDef *h,uint32_t fifo)
@@ -223,7 +264,7 @@ uint32_t HAL_FDCAN_GetRxFifoFillLevel(const FDCAN_HandleTypeDef *h,uint32_t fifo
 HAL_StatusTypeDef HAL_FDCAN_GetRxMessage(FDCAN_HandleTypeDef *h,uint32_t fifo,
                                        FDCAN_RxHeaderTypeDef *header,uint8_t *data)
 {
-    only_imu(h); assert(fifo==FDCAN_RX_FIFO0); ++rx_read_calls;
+    only_imu(h); assert(fifo==FDCAN_RX_FIFO0 && h->State==HAL_FDCAN_STATE_BUSY); ++rx_read_calls;
     if (fails("rx") && rx_read_calls==rx_failure_at) { h->ErrorCode=0x1234U; return HAL_ERROR; }
     assert(hardware_head!=hardware_tail);
     MockRx *item=&hardware_rx[hardware_tail++ & 127U];
@@ -236,7 +277,7 @@ HAL_StatusTypeDef HAL_FDCAN_GetRxMessage(FDCAN_HandleTypeDef *h,uint32_t fifo,
 void HAL_FDCAN_IRQHandler(FDCAN_HandleTypeDef *h)
 {
     only_imu(h); ++irq_calls;
-    /* 生产工程唯一HAL回调的分发另有源码接线测试；这里模拟其CAN2分支。 */
+    /* 生产工程唯一HAL回调的分发另有源码接线测试；这里模拟其CAN3分支。 */
     if (pending_rx_events!=0U) {
         uint32_t events=pending_rx_events; pending_rx_events=0U;
         BspImuCan_OnRxFifo0(events);
@@ -393,4 +434,122 @@ static void rx_critical_sections_and_stop_preservation(void)
     unsigned calls=irq_calls; BspImuCan_IrqHandler(); assert(irq_calls==calls);
     primask=0U; assert(!BspImuCan_PopFrame(&out)); assert(primask==0U);
     assert(stats().received_frames==1U); /* Stop不把旧队列/时间伪装成新数据。 */
+}
+
+/** 真正链接BSP队列+服务+解析器，HAL替身只提供原始硬件帧。 */
+static void rx_service_pipeline(void)
+{
+    ImuService_Init();
+    assert(ImuService_ProcessRx()==0U && init_calls==0U && start_calls==0U);
+    rx_ready();
+    for (unsigned i=0U;i<20U;++i) inject_frame(1000U+i);
+    test_tick=100U; pending_rx_events=FDCAN_IT_RX_FIFO0_NEW_MESSAGE;
+    BspImuCan_IrqHandler();
+    ImuCan_Feedback before, after;
+    assert(ImuService_GetFeedback(&before) && !before.meta[IMU_CAN_DATA_GYRO].received);
+    assert(stats().queue_depth==20U); /* ISR只入队，不提前解析。 */
+    assert(ImuService_ProcessRx()==16U && stats().queue_depth==4U);
+    assert(ImuService_GetFeedback(&after));
+    assert(after.meta[IMU_CAN_DATA_GYRO].received_ms==115U);
+    assert(fabsf(after.gyro_rad_s[0]-1.015f)<0.00001f);
+    assert(ImuService_ProcessRx()==4U && stats().queue_depth==0U);
+    assert(ImuService_GetFeedback(&before));
+    assert(before.meta[IMU_CAN_DATA_GYRO].received_ms==119U);
+    assert(test_tick==120U); /* 出队和解析不能重新调用HAL_GetTick刷新旧帧。 */
+    assert(ImuService_IsFresh(IMU_CAN_MASK_GYRO,619U,500U));
+    assert(!ImuService_IsFresh(IMU_CAN_MASK_GYRO,620U,500U));
+    inject_frame(2000U); test_tick=500U; BspImuCan_IrqHandler();
+    pending_error_status=FDCAN_IT_BUS_OFF; BspImuCan_IrqHandler();
+    assert(ImuService_ProcessRx()==1U);
+    assert(ImuService_GetFeedback(&after) && memcmp(&before,&after,sizeof(before))==0);
+    ImuService_Diagnostics d; assert(ImuService_GetDiagnostics(&d));
+    assert(d.consumed_frames==21U && d.fault_discarded_frames==1U);
+    assert(d.parser.frame_count==20U && d.rx_fault_latched && d.transport.faulted);
+    assert(!ImuService_IsFresh(IMU_CAN_MASK_GYRO,500U,500U));
+    assert(stop_calls==0U && deinit_calls==0U); /* 服务不擅自恢复硬件。 */
+}
+
+/** 没接IMU：能启动接收，不等样本、不伪造在线、不自动重试。 */
+static void startup_without_imu(void)
+{
+    ImuService_Init();
+    assert(ImuService_Start());
+    assert(irq0_enabled && notifications_active && enable_calls==1U);
+    for (unsigned i=0U;i<1000U;++i) {
+        assert(ImuService_ProcessRx()==0U);
+        assert(!ImuService_IsFresh(IMU_CAN_MASK_GYRO,i,100U));
+    }
+    ImuCan_Feedback f; assert(ImuService_GetFeedback(&f));
+    for (unsigned i=0U;i<IMU_CAN_DATA_COUNT;++i) assert(!f.meta[i].received);
+    ImuService_Diagnostics d; assert(ImuService_GetDiagnostics(&d));
+    assert(d.transport.initialized && d.transport.running && !d.transport.faulted);
+    assert(d.parser.frame_count==0U && d.transport.received_frames==0U && !d.rx_fault_latched);
+    assert(test_tick==0U && start_calls==1U); /* 不调用tick自旋等待设备在线。 */
+    assert(ImuService_Start() && start_calls==1U && enable_calls==1U);
+}
+
+static void startup_residuals_and_generation(void)
+{
+    ImuService_Init(); rx_ready();
+    inject_frame(1000U); test_tick=10U; BspImuCan_IrqHandler();
+    assert(ImuService_ProcessRx()==1U);
+    ImuCan_Feedback f; assert(ImuService_GetFeedback(&f) && f.meta[IMU_CAN_DATA_GYRO].received);
+    inject_frame(1100U); BspImuCan_IrqHandler(); /* 软件队列旧帧。 */
+    assert(stats().queue_depth==1U);
+    uint32_t old_generation=stats().generation;
+    assert(BspImuCan_Stop() && !irq0_enabled && !notifications_active);
+    assert(!ImuService_IsFresh(IMU_CAN_MASK_GYRO,11U,100U));
+    assert(ImuService_ProcessRx()==0U && stats().queue_depth==1U);
+    inject_frame(2000U); /* 停收前遗留在硬件FIFO中的旧帧。 */
+    hardware_rx[(hardware_head-1U)&127U].header.DataLength=FDCAN_DLC_BYTES_64;
+    pending_rx_events=FDCAN_IT_RX_FIFO0_NEW_MESSAGE;
+    pending_error_status=FDCAN_IT_BUS_OFF; /* 启动前的旧错误标志。 */
+    inject_on_start=true; /* HAL_Start之后紧接着到一帧新数据3000。 */
+    assert(BspImuCan_Start());
+    BspImuCan_RxDiagnostics d=stats();
+    assert(d.generation==old_generation+1U && d.startup_software_discarded_frames==1U);
+    assert(d.startup_hardware_discarded_frames==1U && d.queue_depth==0U);
+    assert(hardware_head-hardware_tail==1U && pending_error_status==0U);
+    assert(test_tick==12U); /* 丢旧帧不能调用HAL_GetTick洗成新数据。 */
+    assert(ImuService_GetFeedback(&f) && !f.meta[IMU_CAN_DATA_GYRO].received);
+    assert(!ImuService_IsFresh(IMU_CAN_MASK_GYRO,12U,100U));
+    test_tick=100U; BspImuCan_IrqHandler();
+    assert(ImuService_ProcessRx()==1U && ImuService_GetFeedback(&f));
+    assert(f.meta[IMU_CAN_DATA_GYRO].received_ms==100U && fabsf(f.gyro_rad_s[0]-3.0f)<0.00001f);
+    assert(ImuService_IsFresh(IMU_CAN_MASK_GYRO,100U,0U));
+}
+
+static void startup_failure_cases(const char *scenario)
+{
+    ImuService_Init();
+    if (strcmp(scenario,"startup_activate")==0) {
+        failure="activate";
+        assert(!ImuService_Start());
+        assert(stats().start_failure_count==1U && stop_calls==1U && enable_calls==0U);
+    } else if (strcmp(scenario,"startup_read")==0) {
+        assert(BspImuCan_Init()); inject_frame(42U);
+        failure="rx"; rx_failure_at=1U;
+        assert(!BspImuCan_Start());
+        assert(stats().read_error_count==1U && stats().start_failure_count==1U && stop_calls==1U);
+    } else if (strcmp(scenario,"startup_oversize")==0) {
+        assert(BspImuCan_Init());
+        for (unsigned i=0U;i<33U;++i) inject_frame(i);
+        assert(!BspImuCan_Start());
+        assert(start_calls==0U && stats().start_failure_count==1U);
+    } else {
+        assert(strcmp(scenario,"startup_irq_fault")==0);
+        fault_on_enable=true;
+        assert(!ImuService_Start()); /* EnableIRQ立即被bus-off中断抢占。 */
+        assert(enable_calls==1U && stats().last_error_status==FDCAN_IT_BUS_OFF);
+    }
+    assert(stats().faulted && !stats().running && !irq0_enabled);
+    assert(!ImuService_IsFresh(IMU_CAN_MASK_GYRO,0U,100U));
+    unsigned starts=start_calls;
+    assert(ImuService_ProcessRx()==0U && start_calls==starts); /* 没有自动重启。 */
+    if (strcmp(scenario,"startup_activate")==0) {
+        failure="";
+        assert(ImuService_Start()); /* 只有显式调用才重新Stop/Init/Start。 */
+        assert(!stats().faulted && stats().running && irq0_enabled);
+        assert(!ImuService_IsFresh(IMU_CAN_MASK_GYRO,0U,100U));
+    }
 }

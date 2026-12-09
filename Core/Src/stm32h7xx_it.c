@@ -366,14 +366,14 @@ void SysTick_Handler(void)
 /* please refer to the startup file (startup_stm32h7xx.s).                    */
 /******************************************************************************/
 
-/** @brief IMU CAN2中断只转发给BSP；句柄保持私有，不在此解析或控制电机。 */
-void FDCAN2_IT0_IRQHandler(void)
+/** @brief IMU CAN3中断只转发给BSP；句柄保持私有，不在此解析或控制电机。 */
+void FDCAN3_IT0_IRQHandler(void)
 {
   BspImuCan_IrqHandler();
 }
 
-/** @brief 当前所有CAN2事件路由至IT0；保留IT1安全包装，但不启用该NVIC线。 */
-void FDCAN2_IT1_IRQHandler(void)
+/** @brief 当前所有CAN3事件路由至IT0；保留IT1安全包装，但不启用该NVIC线。 */
+void FDCAN3_IT1_IRQHandler(void)
 {
   BspImuCan_IrqHandler();
 }

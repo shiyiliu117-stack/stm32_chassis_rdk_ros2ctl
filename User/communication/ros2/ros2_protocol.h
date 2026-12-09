@@ -41,7 +41,7 @@
  * MAX_PAYLOAD_LEN 限制的是接收命令容器，不代表所有发送反馈均不超过26字节负载。
  *
  * Humble 的 0x40～0x56 附件命令保持原编号和长度；通过 Robot API 分发。
- * 0x48～0x4A 虚拟脉冲和 0x52 MD2202 enable 明确返回 UNSUPPORTED。
+ * 0x48～0x4A 虚拟脉冲和 0x52 辅助轴 enable 明确返回 UNSUPPORTED。
  * 内部 RobotResult/VehicleProfile 也不能直接强转成 ACK 或 A5 车型编号。
  */
 #ifndef __ROS2_PROTOCOL_H__
@@ -86,6 +86,7 @@
 #define ROS2_CMD_AUX_VELOCITY           0x56U
 #define ROS2_CMD_SCAN_HOME              0x57U
 #define ROS2_CMD_AUX_HOME               0x58U
+#define ROS2_CMD_AUX_SPEED_CONFIG       0x6CU
 #define ROS2_CMD_SERVO_ANGLE            0x59U
 #define ROS2_CMD_CAPABILITIES           0x5AU
 #define ROS2_FRAME_CAPABILITIES         0x5BU
@@ -101,6 +102,15 @@
 #define ROS2_CMD_AUX_MOVE_RELATIVE      0x65U
 #define ROS2_CMD_AXIS_DETAIL_QUERY      0x66U
 #define ROS2_FRAME_AXIS_DETAIL          0x67U
+/* 原地IMU定角：6A共14B，angle_deg:f32,max_omega_rad_s:f32；6B共6B，无payload。
+ * 只新增类型，不改原轮速/附件格式。ACK后沿用5F关联、5C/5D查询实际操作终态。 */
+#define ROS2_CMD_CHASSIS_ROTATE         0x6AU
+#define ROS2_CMD_CHASSIS_ROTATE_STOP    0x6BU
+/* IMU发送扩展由imu_telemetry.h组包，不是主机可下发的运动命令。
+ * 68/42B：version:u8,item:u8,flags:u8,reserved:u8,generation:u32,now:u32,
+ * sample_tick:u32,count:u32,data[16]。69/46B：version/flags/reserved16,
+ * generation/now/received_mask/received_frames/overflow/lost/read_errors/hal_error/error_status各u32。
+ * 时间均为HAL毫秒tick，四元数原始Q0..3；未知状态保留原位模式。 */
 /* 固定总长包含4字节前缀和2字节CRC；以下字段按负载内的发送顺序排列：
  * 40/14: start:u16, accel_ms:u16, decel_ms:u16, run:u16（转速单位rpm）。
  * 41,44/10: pulse:i32; 42,43/7: emergency/enable:u8; 45,47/6：空负载。
@@ -137,7 +147,7 @@
  * 65沿用附件写命令ACK/5F关联、命令过期及按轴停止取消规则。
  * 66/7：id:u8（0扫描、1升降、2推杆），只读缓存，不取权、不激活、不发送5F。
  * 67/22：id:u8,flags:u8,position:i32（脉冲）,error:u32,sample_tick_ms:u32,
- * reserved:u16=0；仅响应66，sequence回显，并另按既有规则回复ACK。
+ * aux_speed_pps:u16（轴 1/2 已确认速度，0 不可用）；仅响应66，sequence回显，并另按既有规则回复ACK。
  * flags bit0位置有效、bit1运动状态有效、bit2运动中、bit3回零状态有效、
  * bit4已回零、bit5限位有效、bit6限位激活、bit7错误有效；不由目标推导状态。
  * 状态位仅在对应有效位成立时置位；采样年龄>500ms时全部flags清零。

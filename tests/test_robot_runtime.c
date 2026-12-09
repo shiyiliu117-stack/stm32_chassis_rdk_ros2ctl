@@ -17,6 +17,14 @@ static uint16_t chassis_model;
 static bool enabled, probe_init_ok=true;
 static int16_t probe_duty[2];
 static ServoControlStatus servo_status;
+static ImuCan_Feedback imu_feedback;
+static bool imu_online;
+static uint32_t imu_generation=1U;
+bool ImuService_IsFresh(uint32_t mask,uint32_t now,uint32_t max_age)
+{ (void)mask; return imu_online && ImuRotation_SampleValid(&imu_feedback,now,max_age); }
+bool ImuService_GetFeedback(ImuCan_Feedback *out) { *out=imu_feedback; return imu_online; }
+bool ImuService_GetDiagnostics(ImuService_Diagnostics *out)
+{ memset(out,0,sizeof(*out));out->transport.running=imu_online;out->transport.generation=imu_generation;return true; }
 uint32_t HAL_GetTick(void) { return now_ms; }
 uint32_t __get_PRIMASK(void) { return irq_mask; }
 void __disable_irq(void) { irq_mask=1U; }
@@ -46,10 +54,14 @@ int16_t ProbeLiftMotor_GetSignedDuty(ProbeLiftMotor_TypeDef id) { return probe_d
 void RS485_Bus_DefaultConfig(RS485_BusConfig *c) { memset(c,0,sizeof(*c)); }
 RS485_Result RS485_Bus_Init(RS485_Bus *b,UART_HandleTypeDef *u,const RS485_BusConfig *c,uint32_t n)
 { (void)c;(void)n; b->initialized=true;b->uart=u; return RS485_OK; }
+void YdmtSpeed_Load(uint16_t speed[2]) { (void)speed; }
+bool YdmtSpeed_Save(const uint16_t speed[2]) { (void)speed; return true; }
+RS485_Result BSP_AuxRS485_Init(RS485_Bus *b,uint32_t n)
+{ (void)n; assert(b==&aux_bus); b->initialized=true; return RS485_OK; }
 void RS485_Bus_Task(RS485_Bus *b,uint32_t n) { (void)b;(void)n; }
-void RS485_Bus_OnRxComplete(RS485_Bus *b,UART_HandleTypeDef *u) { assert(b==&axis_bus && u==&huart3); }
-void RS485_Bus_OnTxComplete(RS485_Bus *b,UART_HandleTypeDef *u) { assert(b==&axis_bus && u==&huart3); }
-void RS485_Bus_OnError(RS485_Bus *b,UART_HandleTypeDef *u) { assert(b==&axis_bus && u==&huart3); }
+void RS485_Bus_OnRxComplete(RS485_Bus *b,UART_HandleTypeDef *u) { if (b->uart==u) assert(b==&axis_bus && u==&huart3); }
+void RS485_Bus_OnTxComplete(RS485_Bus *b,UART_HandleTypeDef *u) { if (b->uart==u) assert(b==&axis_bus && u==&huart3); }
+void RS485_Bus_OnError(RS485_Bus *b,UART_HandleTypeDef *u) { if (b->uart==u) assert(b==&axis_bus && u==&huart3); }
 void ScanMotor_DefaultConfig(ScanMotor_Config *c) { memset(c,0,sizeof(*c)); c->stale_ms=1000; }
 RS485_Result ScanMotor_Init(ScanMotor *m,RS485_Bus *b,const ScanMotor_Config *c,uint32_t n)
 { (void)n; m->bus=b;m->config=*c;m->initialized=true;return RS485_OK; }
@@ -128,6 +140,7 @@ static void samples(void)
 }
 static void setup(bool accessories)
 {
+    imu_online=false; memset(&imu_feedback,0,sizeof(imu_feedback));imu_generation=1U;
     initialized=active=probe_ready=false; init_faults=stopping=0; stopping_axes=0; history_cursor=0;
     memset(history,0,sizeof(history));memset(leases,0,sizeof(leases));memset(aux_leases,0,sizeof(aux_leases));
     memset(calibrated,0,sizeof(calibrated));memset(calibration,0,sizeof(calibration));
@@ -138,7 +151,7 @@ static void setup(bool accessories)
     chassis_init_count=model_set_count=scan_writes=scan_stop_count=probe_init_count=0;probe_init_ok=true;
     for (unsigned i=0;i<4U;++i) { motor[i].id=i+1U;motor[i].para.p_total_initialized=1; }
     VehicleConfig config=*VehicleConfig_Get(VEHICLE_PROFILE_RDK_TRACKED);
-    if (accessories) { config.modules=Robot_GetCapabilities();config.scan_node_id=1;config.md2202_node_id=2; }
+    if (accessories) { config.modules=Robot_GetCapabilities();config.scan_node_id=1;config.ydmt_node_id[0]=2;config.ydmt_node_id[1]=3; }
     config.review_required=false;
     assert(Robot_Init(&config)==ROBOT_OK);samples();
     assert(!active && enabled && chassis_init_count==0 && model_set_count==0);
@@ -207,21 +220,13 @@ static void test_fresh_intent_and_heartbeat(void)
 static void test_aux_independent_leases(void)
 {
     setup(true);calibrate();home_known();RobotCommandContext c=ctx(ROBOT_SOURCE_ROS2);
-    assert(Robot_AuxSetVelocityPulseHz(&c,1,100)==ROBOT_ACCEPTED);ack_aux(0);
-    c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_AuxSetVelocityPulseHz(&c,2,200)==ROBOT_ACCEPTED);ack_aux(1);
-    now_ms+=100;samples();c=ctx(ROBOT_SOURCE_ROS2);
-    assert(Robot_AuxSetVelocityPulseHz(&c,2,300)==ROBOT_ACCEPTED);ack_aux(1); /* 续令不能永久BUSY。 */
+    assert(Robot_AuxSetVelocityPulseHz(&c,1,100)==ROBOT_UNSUPPORTED);
+    c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_AuxMoveAbsolute(&c,1,100,20)==ROBOT_ACCEPTED);ack_aux(0);
+    c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_AuxMoveAbsolute(&c,2,200,20)==ROBOT_ACCEPTED);ack_aux(1);
     c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_AuxStop(&c,1,false)==ROBOT_ACCEPTED);
     assert(!aux_leases[0].live && aux_leases[1].live && stop_calls[0]==1 && stop_calls[1]==0);
     assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_AUX_AXES)==CONTROL_AUTH_ROS2_ACCESSORY);
     now_ms+=501;samples();Robot_Task(now_ms);assert(stop_calls[1]==1 && !aux_leases[1].live);
-    /* 轴2的位置动作不能覆盖轴1速度意图看门狗；即使持续控制权心跳，轴1仍应超时。 */
-    setup(true);calibrate();home_known();c=ctx(ROBOT_SOURCE_ROS2);
-    assert(Robot_AuxSetVelocityPulseHz(&c,1,100)==ROBOT_ACCEPTED);ack_aux(0);
-    now_ms+=100;samples();c=ctx(ROBOT_SOURCE_ROS2);
-    assert(Robot_AuxMoveAbsolute(&c,2,200,100)==ROBOT_ACCEPTED);ack_aux(1);
-    now_ms+=450;samples();c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_TouchLease(BIT(AUX_AXES),&c)==ROBOT_OK);
-    Robot_Task(now_ms);assert(stop_calls[0]==1 && stop_calls[1]==0 && aux_leases[1].live);
 }
 static void test_no_fake_completion(void)
 {
@@ -243,6 +248,15 @@ static void test_no_fake_completion(void)
     assert(Robot_AuxHome(&c,1)==ROBOT_ACCEPTED);
     ack_aux(0);Robot_Task(now_ms);assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_RUNNING);
     aux[0].status.homed=aux[0].status.home_valid=true;now_ms++;samples();Robot_Task(now_ms);
+    assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_SUCCEEDED);
+    c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_AuxMoveAbsolute(&c,1,100,0)==ROBOT_ACCEPTED);
+    ack_aux(0);
+    aux[0].status.position_pulse=109;now_ms++;samples();Robot_Task(now_ms);
+    assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_RUNNING);
+    aux[0].status.position_pulse=108;aux[0].status.moving=true;now_ms++;samples();Robot_Task(now_ms);
+    assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_RUNNING);
+    aux[0].status.moving=false;now_ms++;samples();Robot_Task(now_ms);
     assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_SUCCEEDED);
 }
 static void test_emergency_and_faults(void)
@@ -272,7 +286,7 @@ static void test_home_phase_and_sibling_feedback(void)
     now_ms+=501;c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_TouchLease(BIT(SCAN),&c)==ROBOT_OK);
     Robot_Task(now_ms);assert(scan_stop_count==1);
     setup(true);calibrate();home_known();c=ctx(ROBOT_SOURCE_ROS2);
-    assert(Robot_AuxSetVelocityPulseHz(&c,2,100)==ROBOT_ACCEPTED);ack_aux(1);
+    assert(Robot_AuxMoveAbsolute(&c,2,100,20)==ROBOT_ACCEPTED);ack_aux(1);
     c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_AuxStop(&c,1,false)==ROBOT_ACCEPTED);
     now_ms++;aux[1].status.position_ms=aux[1].status.motion_ms=aux[1].status.limit_ms=now_ms;
     assert(!aux[0].status.motion_valid);Robot_Task(now_ms);
@@ -282,11 +296,11 @@ static void test_advance_stop_and_accessory_completion(void)
 {
     setup(true);calibrate();home_known();RobotCommandContext c=ctx(ROBOT_SOURCE_ROS2);
     aux[0].status.position_pulse=1490;
-    assert(Robot_AuxSetVelocityPulseHz(&c,1,100)==ROBOT_INVALID_ARGUMENT);
+    assert(Robot_AuxMoveAbsolute(&c,1,1501,20)==ROBOT_INVALID_ARGUMENT);
     assert(aux_writes[0]==0);
     aux[0].status.position_pulse=500;c=ctx(ROBOT_SOURCE_ROS2);
-    assert(Robot_AuxSetVelocityPulseHz(&c,1,100)==ROBOT_ACCEPTED);ack_aux(0);
-    now_ms++;samples();aux[0].status.position_pulse=1490;Robot_Task(now_ms);
+    assert(Robot_AuxMoveAbsolute(&c,1,100,20)==ROBOT_ACCEPTED);ack_aux(0);
+    now_ms++;samples();aux[0].status.position_valid=false;Robot_Task(now_ms);
     assert(stop_calls[0]==1 && aux[0].status.position_pulse<calibration[1].maximum_pulse);
     setup(true);c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_ScanEnable(&c,true)==ROBOT_ACCEPTED);
     RobotOperation op;assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_RUNNING);
@@ -325,10 +339,150 @@ static void test_read_only_chassis_handover(void)
     assert(RobotSafety_IsAlarmActive()); /* 只读检查不能清故障。 */
     assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_REMOTE);
 }
+/* 普通停车只撤销输出，不能替代 CH11 的安全交还确认。
+ * 使用真实 Robot 和仲裁实现，覆盖接管后的清零及随后到达的 ROS 停车帧。 */
+static void test_stop_preserves_remote_ownership(void)
+{
+    setup(false);
+    RobotCommandContext c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_SetChassisTwist(&c,0.1f,0,true)==ROBOT_OK);
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_CHASSIS,CONTROL_AUTH_REMOTE,now_ms));
+    c=ctx(ROBOT_SOURCE_REMOTE);
+    assert(Robot_Stop(&c,BIT(CHASSIS),false)==ROBOT_ACCEPTED);
+    assert(motor[1].ctrl.vel_set==0 && motor[3].ctrl.vel_set==0);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_REMOTE);
+    now_ms++;samples();Robot_Task(now_ms);
+    c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_Stop(&c,BIT(CHASSIS),false)==ROBOT_ACCEPTED);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_REMOTE);
+    now_ms++;samples();Robot_Task(now_ms);
+    c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_SetChassisTwist(&c,0.1f,0,true)==ROBOT_NO_AUTHORITY);
+    c=ctx(ROBOT_SOURCE_REMOTE);
+    assert(Robot_SetChassisTwist(&c,0.1f,0,true)==ROBOT_OK);
+
+    /* 探头的 ROS 零占空比也走 Robot_Stop，同样不能交还遥控域。 */
+    const int16_t duty[2]={500,-500};
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_PROBE,CONTROL_AUTH_REMOTE,now_ms));
+    c=ctx(ROBOT_SOURCE_REMOTE);assert(Robot_SetProbeDuty(&c,duty)==ROBOT_OK);
+    c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_Stop(&c,BIT(PROBE),false)==ROBOT_OK);
+    assert(probe_duty[0]==0 && probe_duty[1]==0);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_PROBE)==CONTROL_AUTH_REMOTE);
+    c=ctx(ROBOT_SOURCE_ROS2);assert(Robot_SetProbeDuty(&c,duty)==ROBOT_NO_AUTHORITY);
+    c=ctx(ROBOT_SOURCE_REMOTE);assert(Robot_SetProbeDuty(&c,duty)==ROBOT_OK);
+    c=ctx(ROBOT_SOURCE_REMOTE);assert(Robot_Stop(&c,BIT(PROBE),false)==ROBOT_OK);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_PROBE)==CONTROL_AUTH_REMOTE);
+}
+
+/* 旧 ROS 意图失去权限、或遥控运动意图停止续期，都只能停车，不能暗中交还。 */
+static void test_runtime_stop_preserves_remote_ownership(void)
+{
+    setup(false);
+    RobotCommandContext c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_SetChassisTwist(&c,0.1f,0,true)==ROBOT_OK);
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_CHASSIS,CONTROL_AUTH_REMOTE,now_ms));
+    now_ms++;samples();Robot_Task(now_ms);
+    assert(motor[1].ctrl.vel_set==0 && motor[3].ctrl.vel_set==0);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_REMOTE);
+
+    setup(false);c=ctx(ROBOT_SOURCE_REMOTE);
+    assert(Robot_SetChassisTwist(&c,0.1f,0,true)==ROBOT_OK);
+    now_ms+=501;samples();
+    ControlAuthority_TouchDomain(CONTROL_DOMAIN_CHASSIS,CONTROL_AUTH_REMOTE,now_ms);
+    Robot_Task(now_ms);
+    assert(motor[1].ctrl.vel_set==0 && motor[3].ctrl.vel_set==0);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_REMOTE);
+    now_ms++;samples();Robot_Task(now_ms);
+    c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_CanCommand(&c,VEHICLE_MODULE_CHASSIS)==ROBOT_NO_AUTHORITY);
+    /* 只有独立交还路径明确释放后，ROS 才能重新取得控制权。 */
+    ControlAuthority_ReleaseAllDomains(CONTROL_AUTH_REMOTE);
+    assert(Robot_CanCommand(&c,VEHICLE_MODULE_CHASSIS)==ROBOT_OK);
+}
+
+/* 真实Robot+真实PD模块；只有IMU/电机硬件边界由本文件替代。 */
+static void imu_sample(float angle,float rate)
+{
+    imu_online=true;
+    imu_feedback.quaternion[0]=cosf(angle*0.5f);
+    imu_feedback.quaternion[1]=imu_feedback.quaternion[2]=0;
+    imu_feedback.quaternion[3]=sinf(angle*0.5f);
+    imu_feedback.gyro_rad_s[2]=rate;
+    const unsigned items[2]={IMU_CAN_DATA_QUATERNION,IMU_CAN_DATA_GYRO};
+    for (unsigned i=0;i<2U;++i) {
+        ImuCan_DataMeta *meta=&imu_feedback.meta[items[i]];
+        meta->received=true;meta->received_ms=now_ms;++meta->update_count;
+    }
+}
+static void test_imu_rotation_runtime(void)
+{
+    setup(false);RobotCommandContext c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_RotateRelativeDeg(&c,90,0.2f)==ROBOT_STALE_FEEDBACK);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_NONE);
+    imu_sample(0,0);c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_RotateRelativeDeg(&c,90,0.2f)==ROBOT_ACCEPTED);
+    const uint32_t operation_id=c.request_id;
+    assert(Robot_RotateRelativeDeg(&c,90,0.2f)==ROBOT_INVALID_ARGUMENT); /* 不重放。 */
+    float angle=0,rate=0;
+    RobotOperation operation;
+    for (unsigned i=0;i<2000U;++i) {
+        now_ms+=10U;angle+=rate*0.01f;imu_sample(angle,rate);samples();
+        if (i%10U==0) { RobotCommandContext heartbeat=ctx(ROBOT_SOURCE_ROS2);
+            assert(Robot_Heartbeat(&heartbeat,BIT(CHASSIS))==ROBOT_OK); }
+        Robot_Task(now_ms);
+        rate=rotation.omega_rad_s;
+        assert(Robot_GetOperation(ROBOT_SOURCE_ROS2,operation_id,&operation)==ROBOT_OK);
+        if (operation.state==ROBOT_OP_SUCCEEDED) break;
+        assert(operation.state==ROBOT_OP_RUNNING);
+        RobotCommandContext zero=ctx(ROBOT_SOURCE_ROS2);const float wheels[4]={0};
+        const float before=motor[3].ctrl.vel_set;
+        assert(Robot_SetWheelSpeedsLegacy(&zero,wheels,true)==ROBOT_OK);
+        assert(motor[3].ctrl.vel_set==before); /* 零轮速既不覆盖旋转，也不取消动作记录。 */
+        RobotCommandContext moving=ctx(ROBOT_SOURCE_ROS2);
+        assert(Robot_SetChassisTwist(&moving,0.1f,0,true)==ROBOT_BUSY);
+    }
+    assert(operation.state==ROBOT_OP_SUCCEEDED && fabsf(angle-1.5707963f)<0.02f);
+    assert(motor[1].ctrl.vel_set==0 && motor[3].ctrl.vel_set==0);
+    /* 普通零轮速持续收到，但没有显式任务心跳，仍必须停止。 */
+    setup(false);imu_sample(0,0);c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_RotateRelativeDeg(&c,-90,0.2f)==ROBOT_ACCEPTED);
+    const uint32_t timed_id=c.request_id;
+    for (unsigned i=0;i<32U;++i) {
+        now_ms+=10;imu_sample(0,0);samples();const float wheels[4]={0};
+        RobotCommandContext zero=ctx(ROBOT_SOURCE_ROS2);
+        assert(Robot_SetWheelSpeedsLegacy(&zero,wheels,true)==ROBOT_OK);
+        Robot_Task(now_ms);
+        assert(Robot_GetOperation(ROBOT_SOURCE_ROS2,timed_id,&operation)==ROBOT_OK);
+        if (operation.state!=ROBOT_OP_RUNNING) break;
+    }
+    assert(Robot_GetOperation(ROBOT_SOURCE_ROS2,timed_id,&operation)==ROBOT_OK);
+    assert(operation.state==ROBOT_OP_FAILED && motor[3].ctrl.vel_set==0);
+    /* CAN重启/失联均不把新参考姿态拼接到旧动作；人工接管取消而非争抢轮速。 */
+    setup(false);imu_sample(0,0);c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_RotateRelativeDeg(&c,90,0.2f)==ROBOT_ACCEPTED);
+    ++imu_generation;now_ms+=10;imu_sample(0,0);samples();Robot_Task(now_ms);
+    assert(Robot_GetOperation(ROBOT_SOURCE_ROS2,c.request_id,&operation)==ROBOT_OK);
+    assert(operation.state==ROBOT_OP_FAILED);
+    setup(false);imu_sample(0,0);c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_RotateRelativeDeg(&c,90,0.2f)==ROBOT_ACCEPTED);
+    RobotCommandContext remote=ctx(ROBOT_SOURCE_REMOTE);
+    assert(Robot_SetChassisTwist(&remote,0.1f,0,true)==ROBOT_OK);
+    assert(Robot_GetOperation(ROBOT_SOURCE_ROS2,c.request_id,&operation)==ROBOT_OK);
+    assert(operation.state==ROBOT_OP_CANCELLED && rotation.state==IMU_ROTATION_IDLE);
+    setup(false);imu_sample(0,0);c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_RotateRelativeDeg(&c,90,0.2f)==ROBOT_ACCEPTED);
+    RobotCommandContext stop=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_Stop(&stop,BIT(CHASSIS),false)==ROBOT_ACCEPTED);
+    assert(Robot_GetOperation(ROBOT_SOURCE_ROS2,c.request_id,&operation)==ROBOT_OK);
+    assert(operation.state==ROBOT_OP_CANCELLED && rotation.state==IMU_ROTATION_IDLE);
+}
+
 int main(void)
 {
+    test_imu_rotation_runtime();
     test_core();test_fresh_intent_and_heartbeat();test_aux_independent_leases();test_no_fake_completion();test_emergency_and_faults();
     test_home_phase_and_sibling_feedback();test_advance_stop_and_accessory_completion();
     test_read_only_chassis_handover();
+    test_stop_preserves_remote_ownership();test_runtime_stop_preserves_remote_ownership();
     puts("Robot runtime: init, feedback, authority, intent, stop, dual-axis, history and recovery PASS");return 0;
 }

@@ -7,6 +7,9 @@
  * HAL 回调只交给总线的接收环形缓冲；所有业务命令均在主循环执行。
  */
 #include "app/robot.h"
+#include "app/imu_service.h"
+#include "control/imu_rotation.h"
+#include "config/imu_rotation_config.h"
 #ifdef ROBOT_HOST_TEST
 #include "test_robot_adapters.h"
 #else
@@ -16,10 +19,12 @@
 #include "drivers/probe/probe_lift_motor.h"
 #include "usart.h"
 #endif
+#include "bsp/bsp_aux_rs485.h"
 #include "control/control_authority.h"
 #include "control/robot_safety_manager.h"
 #include "drivers/scan/scan_motor.h"
 #include "drivers/lift/lift_motor.h"
+#include "drivers/lift/ydmt_speed_store.h"
 #include "drivers/servo/servo_control.h"
 #include <math.h>
 #include <string.h>
@@ -27,7 +32,7 @@
 
 #define BIT(n) VEHICLE_MODULE_BIT(VEHICLE_MODULE_##n)
 #define ACTUATORS (BIT(CHASSIS)|BIT(PROBE)|BIT(SCAN)|BIT(AUX_AXES)|BIT(PULSE)|BIT(SERVO))
-typedef enum { OP_SYNC, OP_STREAM, OP_SCAN, OP_AUX, OP_STOP } OperationKind;
+typedef enum { OP_SYNC, OP_STREAM, OP_SCAN, OP_AUX, OP_STOP, OP_IMU_ROTATE } OperationKind;
 typedef struct {
     bool used;
     RobotCommandContext context;
@@ -52,14 +57,29 @@ static uint8_t stopping_axes;
 static uint32_t stop_tick[VEHICLE_MODULE_COUNT], aux_stop_tick[2];
 static RobotProbeFeedback probe_feedback;
 static RS485_Bus axis_bus;
+static RS485_Bus aux_bus;
 static ScanMotor scan;
 static LiftMotor aux[2];
 static RobotAxisCalibration calibration[3]; /* scan、升降、推杆。 */
 static bool calibrated[3];
 static OperationRecord history[ROBOT_OPERATION_HISTORY_SIZE];
 static unsigned history_cursor;
+static ImuRotation rotation;
+static uint32_t rotation_generation, rotation_heartbeat_ms, rotation_stop_ms;
+/* 不把IMU重启后的新姿态继续接到旧动作上；仅显式旋转依赖IMU。 */
+static bool rotation_feedback(ImuCan_Feedback *feedback, uint32_t *generation)
+{
+    ImuService_Diagnostics diagnostics;
+    const uint32_t required=IMU_CAN_MASK_QUATERNION|IMU_CAN_MASK_GYRO;
+    if (!ImuService_IsFresh(required,HAL_GetTick(),100U) ||
+        !ImuService_GetFeedback(feedback) || !ImuService_GetDiagnostics(&diagnostics) ||
+        diagnostics.rx_fault_latched || diagnostics.transport.faulted ||
+        !diagnostics.transport.running) return false;
+    *generation=diagnostics.transport.generation;
+    return true;
+}
 static IntentLease leases[VEHICLE_MODULE_COUNT];
-/* MD2202共享仲裁域，但两个电机的运动意图与超时必须独立。 */
+/* YDMTMCA 共享辅助轴仲裁域，但两个电机的运动意图与超时必须独立。 */
 static IntentLease aux_leases[2];
 static bool source_valid(RobotSource source) { return (unsigned)source <= ROBOT_SOURCE_INTERNAL; }
 static bool fresh(uint32_t now, uint32_t sample) { return (uint32_t)(now-sample) <= ROBOT_FEEDBACK_MAX_AGE_MS; }
@@ -175,6 +195,12 @@ static OperationRecord *reserve(const RobotCommandContext *c)
     }
     return NULL;
 }
+static OperationRecord *active_rotation(void)
+{
+    for (unsigned i=0;i<ROBOT_OPERATION_HISTORY_SIZE;++i)
+        if (running(&history[i]) && history[i].kind==OP_IMU_ROTATE) return &history[i];
+    return NULL;
+}
 static bool operation_busy(VehicleModule m, uint8_t axes)
 {
     for (unsigned i=0; i<ROBOT_OPERATION_HISTORY_SIZE; ++i)
@@ -268,7 +294,7 @@ RobotResult Robot_GetStatus(RobotStatus *out)
     if (Robot_IsModuleEnabled(VEHICLE_MODULE_AUX_AXES)) {
         bool ready=true;
         for (unsigned i=0;i<2U;++i) { LiftMotor_Status s={0}; (void)LiftMotor_GetStatus(&aux[i],HAL_GetTick(),&s);
-            if (!s.position_valid || !s.motion_valid || !s.limit_valid) ready=false; }
+            if (!s.position_valid || !s.motion_valid) ready=false; }
         if (ready) out->ready|=BIT(AUX_AXES);
     }
     if (Robot_IsModuleEnabled(VEHICLE_MODULE_SERVO)) {
@@ -331,9 +357,20 @@ RobotResult Robot_TouchLease(VehicleModuleMask modules, const RobotCommandContex
             return ROBOT_NO_AUTHORITY;
     for (unsigned i=0;i<VEHICLE_MODULE_COUNT;++i) if ((modules&(1U<<i))!=0U)
         ControlAuthority_TouchDomain(domain((VehicleModule)i),owner_for(c->source,(VehicleModule)i),c->received_tick_ms);
+    /* 只有显式任务心跳延长定角动作；普通零轮速不具备这一语义。 */
+    OperationRecord *rot=active_rotation();
+    if (rot && (modules&BIT(CHASSIS)) && rot->context.source==c->source)
+        rotation_heartbeat_ms=HAL_GetTick();
     return ROBOT_OK;
 }
 RobotResult Robot_Heartbeat(const RobotCommandContext *c, VehicleModuleMask modules) { return Robot_TouchLease(modules,c); }
+static bool save_aux_speed(uint8_t axis_id, uint16_t speed_pps)
+{
+    uint16_t speeds[] = {aux[0].config.speed_limit_pps, aux[1].config.speed_limit_pps};
+    speeds[axis_id - 1U] = speed_pps;
+    return YdmtSpeed_Save(speeds);
+}
+
 RobotResult Robot_Init(const VehicleConfig *config)
 {
     if (config==NULL) return ROBOT_INVALID_ARGUMENT;
@@ -341,6 +378,7 @@ RobotResult Robot_Init(const VehicleConfig *config)
     if (initialized) return ROBOT_BUSY;
     if (VehicleConfig_CheckBoot(config,Robot_GetCapabilities())!=VEHICLE_CONFIG_OK) return ROBOT_CONFIG_ERROR;
     configuration=*config;
+    ImuRotation_Cancel(&rotation);
     uint32_t now=HAL_GetTick();
     ControlAuthority_Init(now); RobotSafety_Init();
     initialized=true; active=false;
@@ -357,16 +395,21 @@ RobotResult Robot_Init(const VehicleConfig *config)
         ScanMotor_Config s; ScanMotor_DefaultConfig(&s); s.node_id=config->scan_node_id; s.stale_ms=ROBOT_FEEDBACK_MAX_AGE_MS;
         if (ScanMotor_Init(&scan,&axis_bus,&s,now)!=RS485_OK) init_faults|=BIT(SCAN);
     }
+    if ((config->modules&BIT(AUX_AXES))!=0U && BSP_AuxRS485_Init(&aux_bus,now)!=RS485_OK)
+        init_faults|=BIT(AUX_AXES);
+    uint16_t aux_speeds[2] = {1000U, 1000U};
+    if (Robot_IsModuleEnabled(VEHICLE_MODULE_AUX_AXES)) YdmtSpeed_Load(aux_speeds);
     if (Robot_IsModuleEnabled(VEHICLE_MODULE_AUX_AXES)) for (unsigned i=0;i<2U;++i) {
-        LiftMotor_Config a; LiftMotor_DefaultConfig(&a,(uint8_t)(i+1U)); a.node_id=config->md2202_node_id; a.stale_ms=ROBOT_FEEDBACK_MAX_AGE_MS;
-        if (LiftMotor_Init(&aux[i],&axis_bus,&a,now)!=RS485_OK) init_faults|=BIT(AUX_AXES);
+        LiftMotor_Config a; LiftMotor_DefaultConfig(&a,(uint8_t)(i+1U)); a.node_id=config->ydmt_node_id[i]; a.stale_ms=ROBOT_FEEDBACK_MAX_AGE_MS;
+        a.speed_limit_pps=aux_speeds[i]; a.persist_speed=save_aux_speed;
+        if (LiftMotor_Init(&aux[i],&aux_bus,&a,now)!=RS485_OK) init_faults|=BIT(AUX_AXES);
     }
     if (Robot_IsModuleEnabled(VEHICLE_MODULE_SERVO) && Servo_Control_Init()!=TIMER_ACCESSORY_OK) init_faults|=BIT(SERVO);
     return init_faults!=0U ? ROBOT_IO_ERROR : ROBOT_OK;
 }
-void Robot_OnUartRxComplete(UART_HandleTypeDef *uart) { if (axis_bus.initialized && uart==&huart3) RS485_Bus_OnRxComplete(&axis_bus,uart); }
-void Robot_OnUartTxComplete(UART_HandleTypeDef *uart) { if (axis_bus.initialized && uart==&huart3) RS485_Bus_OnTxComplete(&axis_bus,uart); }
-void Robot_OnUartError(UART_HandleTypeDef *uart) { if (axis_bus.initialized && uart==&huart3) RS485_Bus_OnError(&axis_bus,uart); }
+void Robot_OnUartRxComplete(UART_HandleTypeDef *uart) { RS485_Bus_OnRxComplete(&axis_bus,uart); RS485_Bus_OnRxComplete(&aux_bus,uart); }
+void Robot_OnUartTxComplete(UART_HandleTypeDef *uart) { RS485_Bus_OnTxComplete(&axis_bus,uart); RS485_Bus_OnTxComplete(&aux_bus,uart); }
+void Robot_OnUartError(UART_HandleTypeDef *uart) { RS485_Bus_OnError(&axis_bus,uart); RS485_Bus_OnError(&aux_bus,uart); }
 
 static RobotResult wheel_command(const RobotCommandContext *c, const float wheels[4], bool enable, bool legacy,
                                 bool twist, float v, float w)
@@ -375,9 +418,22 @@ static RobotResult wheel_command(const RobotCommandContext *c, const float wheel
     for (unsigned i=0;i<4U;++i) if (!isfinite(wheels[i])) return ROBOT_INVALID_ARGUMENT;
     bool tracked=Chassis_Motor_Get_Model()==CHASSIS_MODEL_TRACKED_2WD;
     if (tracked && (wheels[0]!=0.0f || wheels[2]!=0.0f)) return ROBOT_INVALID_ARGUMENT;
+    /* 独占旋转期间，ros2_control硬件适配器仍可能周期发送零轮速。
+     * 零值不覆盖旋转，也不续旋转心跳；非零ROS轮速明确BUSY，停止位仍走Robot_Stop。
+     * 遥控命令保留原抢占路径，下面取消旋转记录后直接执行人工输出。 */
+    OperationRecord *rot=active_rotation();
+    if (rot && c && c->source!=ROBOT_SOURCE_REMOTE) {
+        RobotResult checked=context_check(c,false);
+        if (checked!=ROBOT_OK) return checked;
+        if (!enable && !legacy) return ROBOT_BUSY;
+        if (v!=0.0f || w!=0.0f) return ROBOT_BUSY;
+        for (unsigned i=0;i<4U;++i) if (wheels[i]!=0.0f) return ROBOT_BUSY;
+        return ROBOT_OK;
+    }
     RobotResult r=command_gate(c,VEHICLE_MODULE_CHASSIS,enable); if (r!=ROBOT_OK) return r;
     if (find_record(c->source,c->request_id)) return ROBOT_INVALID_ARGUMENT;
     cancel_records(BIT(CHASSIS),3U,HAL_GetTick());
+    ImuRotation_Cancel(&rotation);
     OperationRecord *op=reserve(c); if (!op) return ROBOT_BUSY;
     op->modules=BIT(CHASSIS); op->kind=OP_STREAM;
     Chassis_RelativeMove_Cancel();
@@ -399,6 +455,46 @@ RobotResult Robot_SetChassisTwist(const RobotCommandContext *c,float v,float w,b
     if (!isfinite(v)||!isfinite(w)) return ROBOT_INVALID_ARGUMENT;
     const float zero[4]={0}; return wheel_command(c,zero,enable,false,true,v,w);
 }
+
+RobotResult Robot_RotateRelativeDeg(const RobotCommandContext *context,
+                                  float angle_deg, float max_omega_rad_s)
+{
+    if (!isfinite(angle_deg) || angle_deg==0.0f || fabsf(angle_deg)>180.0f ||
+        !isfinite(max_omega_rad_s) || max_omega_rad_s<0.05f || max_omega_rad_s>0.5f)
+        return ROBOT_INVALID_ARGUMENT;
+    RobotResult checked=context_check(context,false);
+    if (checked!=ROBOT_OK) return checked;
+    if (!initialized) return ROBOT_NOT_READY;
+    if (context->request_id==0U) return ROBOT_INVALID_ARGUMENT;
+    if (context->source==ROBOT_SOURCE_INTERNAL) return ROBOT_NO_AUTHORITY;
+    if (!isfinite(IMU_ROTATION_MOTOR_SIGN) || fabsf(IMU_ROTATION_MOTOR_SIGN)!=1.0f)
+        return ROBOT_CONFIG_ERROR;
+    if (find_record(context->source,context->request_id)) return ROBOT_INVALID_ARGUMENT;
+    if (operation_busy(VEHICLE_MODULE_CHASSIS,3U) || !wheels_stationary()) return ROBOT_BUSY;
+    ImuCan_Feedback feedback;
+    uint32_t generation;
+    if (!rotation_feedback(&feedback,&generation)) return ROBOT_STALE_FEEDBACK;
+    ImuRotationConfig config;
+    ImuRotation_DefaultConfig(&config);
+    ImuRotation candidate={0};
+    if (!ImuRotation_Start(&candidate,&config,&feedback,HAL_GetTick(),angle_deg,max_omega_rad_s))
+        return ROBOT_NOT_READY;
+    checked=command_gate(context,VEHICLE_MODULE_CHASSIS,true);
+    if (checked!=ROBOT_OK) return checked;
+    OperationRecord *op=reserve(context);
+    if (!op) return ROBOT_BUSY;
+    cancel_records(BIT(CHASSIS),3U,HAL_GetTick());
+    /* 本条记录尚无modules，不参与旧动作取消；现在明确建立旋转动作。 */
+    op->kind=OP_IMU_ROTATE; op->modules=BIT(CHASSIS);
+    finish(op,ROBOT_OP_RUNNING,ROBOT_ACCEPTED,HAL_GetTick());
+    rotation=candidate;
+    rotation_generation=generation;
+    rotation_heartbeat_ms=HAL_GetTick();
+    Chassis_RelativeMove_Cancel(); Motor_Stop(); Chassis_Motor_Enable();
+    lease(context,VEHICLE_MODULE_CHASSIS,false);
+    return ROBOT_ACCEPTED;
+}
+
 RobotResult Robot_SetProbeDuty(const RobotCommandContext *c,const int16_t duty[2])
 {
     if (!duty || duty[0]<-1000 || duty[0]>1000 || duty[1]<-1000 || duty[1]>1000) return ROBOT_INVALID_ARGUMENT;
@@ -508,23 +604,6 @@ static bool in_travel(unsigned slot,int64_t target)
 {
     return calibrated[slot] && target>=calibration[slot].minimum_pulse && target<=calibration[slot].maximum_pulse;
 }
-/* 软件提前停车预算：旧位置样本年龄 + 共享总线最长排队 + 在途事务/停止ACK各一轮
- * + 超时隔离 + MD节点间隔 + 500ms保守执行余量。这里没有实测减速度模型，
- * 不能作为机械安全保证；现场仍须限位/独立保护，并实测停车距离满足该余量。
- * 全部中间值使用64位，负速度和INT32边界不得溢出。 */
-static bool velocity_margin(unsigned id,int32_t speed,const LiftMotor_Status *s,uint32_t now)
-{
-    if (!s->position_valid || !in_travel(id,s->position_pulse)) return false;
-    uint32_t timeout=aux[id-1U].config.timeout_ms;
-    if (Robot_IsModuleEnabled(VEHICLE_MODULE_SCAN) && scan.config.timeout_ms>timeout) timeout=scan.config.timeout_ms;
-    uint64_t budget=(uint64_t)(now-s->position_ms)+axis_bus.config.queue_timeout_ms+
-        2ULL*timeout+axis_bus.config.recovery_ms+axis_bus.config.node2_gap_ms+500U;
-    uint64_t hz=speed<0 ? (uint64_t)(-(int64_t)speed) : (uint64_t)speed;
-    uint64_t needed=(hz*budget+999U)/1000U+1U;
-    int64_t remaining=speed<0 ? (int64_t)s->position_pulse-calibration[id].minimum_pulse :
-        (int64_t)calibration[id].maximum_pulse-s->position_pulse;
-    return remaining>0 && (uint64_t)remaining>needed;
-}
 static RobotResult scan_command(const RobotCommandContext *c,const ScanMotor_Command *command)
 {
     RobotResult r=command_gate(c,VEHICLE_MODULE_SCAN,true); if (r!=ROBOT_OK) return r;
@@ -591,23 +670,23 @@ RobotResult Robot_ScanClearAlarm(const RobotCommandContext *c)
 static RobotResult aux_command(const RobotCommandContext *c,uint8_t id,LiftMotor_Command *command)
 {
     if (id<1U || id>2U || command->speed_raw>100000U) return ROBOT_INVALID_ARGUMENT;
-    if (command->kind==LIFT_COMMAND_VELOCITY && (command->value < -100000 || command->value>100000)) return ROBOT_INVALID_ARGUMENT;
     RobotResult r=command_gate(c,VEHICLE_MODULE_AUX_AXES,true); if (r!=ROBOT_OK) return r;
+    if (command->kind==LIFT_COMMAND_VELOCITY) return ROBOT_UNSUPPORTED;
     if (operation_busy(VEHICLE_MODULE_AUX_AXES,(uint8_t)(1U<<(id-1U)))) return ROBOT_BUSY;
     if (find_record(c->source,c->request_id)) return ROBOT_INVALID_ARGUMENT;
     LiftMotor_Status s={0}; (void)LiftMotor_GetStatus(&aux[id-1U],HAL_GetTick(),&s);
     if (s.busy) return ROBOT_BUSY; /* 寄存器写尚未ACK时不能覆盖底层事务。 */
-    if (!s.position_valid || !s.motion_valid || !s.limit_valid || !calibrated[id]) return ROBOT_NOT_READY;
-    if (s.moving && command->kind!=LIFT_COMMAND_VELOCITY) return ROBOT_BUSY;
+    bool config_speed=command->kind==LIFT_COMMAND_SPEED_CONFIG;
+    if (!s.position_valid || !s.motion_valid || (!config_speed && !calibrated[id])) return ROBOT_NOT_READY;
+    if (config_speed && !wheels_stationary()) return ROBOT_BUSY;
+    if (s.moving) return ROBOT_BUSY;
     if (command->kind==LIFT_COMMAND_HOME) {
         if (!calibration[id].home_limit_verified) return ROBOT_NOT_READY;
-    } else {
+    } else if (!config_speed) {
         if (!(s.home_valid && s.homed) && !calibration[id].reference_verified) return ROBOT_NOT_READY;
         int64_t target=command->value;
         if (command->kind==LIFT_COMMAND_MOVE_RELATIVE) target=(int64_t)s.position_pulse+command->value;
-        if (command->kind==LIFT_COMMAND_VELOCITY) {
-            if (!velocity_margin(id,command->value,&s,HAL_GetTick())) return ROBOT_INVALID_ARGUMENT;
-        } else if (target<INT32_MIN || target>INT32_MAX || !in_travel(id,target)) return ROBOT_INVALID_ARGUMENT;
+        if (target < 0 || target > INT32_MAX || !in_travel(id,target)) return ROBOT_INVALID_ARGUMENT;
     }
     cancel_records(BIT(AUX_AXES),(uint8_t)(1U<<(id-1U)),HAL_GetTick());
     OperationRecord *op=reserve(c); if (!op) return ROBOT_BUSY;
@@ -616,7 +695,7 @@ static RobotResult aux_command(const RobotCommandContext *c,uint8_t id,LiftMotor
     r=bus_result(LiftMotor_CommandSubmit(&aux[id-1U],command,HAL_GetTick())); op->sequence=aux[id-1U].status.command_sequence;
     if (r!=ROBOT_ACCEPTED && r!=ROBOT_OK) { finish(op,ROBOT_OP_FAILED,r,HAL_GetTick()); return r; }
     finish(op,ROBOT_OP_RUNNING,ROBOT_ACCEPTED,HAL_GetTick());
-    aux_leases[id-1U]=(IntentLease){true,command->kind==LIFT_COMMAND_VELOCITY,c->source,c->received_tick_ms};
+    aux_leases[id-1U]=(IntentLease){true,false,c->source,c->received_tick_ms};
     return ROBOT_ACCEPTED;
 }
 RobotResult Robot_AuxMoveAbsolute(const RobotCommandContext *c,uint8_t id,int32_t pulse,uint32_t speed)
@@ -625,6 +704,19 @@ RobotResult Robot_AuxMoveRelative(const RobotCommandContext *c,uint8_t id,int32_
 { LiftMotor_Command x={LIFT_COMMAND_MOVE_RELATIVE,delta,speed}; return aux_command(c,id,&x); }
 RobotResult Robot_AuxSetVelocityPulseHz(const RobotCommandContext *c,uint8_t id,int32_t speed)
 { if (speed==0) return Robot_AuxStop(c,id,false); LiftMotor_Command x={LIFT_COMMAND_VELOCITY,speed,0}; return aux_command(c,id,&x); }
+RobotResult Robot_AuxConfigureSpeed(const RobotCommandContext *c,uint8_t id,uint16_t speed)
+{
+    if (speed<10U || speed>3200U) return ROBOT_INVALID_ARGUMENT;
+    LiftMotor_Command x={LIFT_COMMAND_SPEED_CONFIG,0,speed}; return aux_command(c,id,&x);
+}
+uint16_t Robot_GetAuxConfiguredSpeed(uint8_t id)
+{
+    if (id<1U || id>2U || !aux[id-1U].configured) return 0U;
+    LiftMotor_Status status={0};
+    if (LiftMotor_GetStatus(&aux[id-1U],HAL_GetTick(),&status)!=RS485_OK ||
+        !status.motion_valid) return 0U;
+    return aux[id-1U].config.speed_limit_pps;
+}
 RobotResult Robot_AuxHome(const RobotCommandContext *c,uint8_t id)
 { LiftMotor_Command x={LIFT_COMMAND_HOME,0,0}; return aux_command(c,id,&x); }
 RobotResult Robot_PulseStart(const RobotCommandContext *c,uint16_t turns,uint32_t ppr,uint32_t speed,bool both)
@@ -694,9 +786,16 @@ static RobotResult request_stop(VehicleModuleMask modules,uint8_t axes,uint32_t 
         }
         leases[i].live=false;
         ControlAuthoritySource owner=ControlAuthority_GetDomainOwner(domain(m));
-        if (owner!=CONTROL_AUTH_NONE) ControlAuthority_ReleaseDomain(domain(m),owner);
+        /* 停车与交还是两件事。遥控接管后的清零、ROS 迟到的停止帧、
+         * 旧运动意图失权/超时都必须撤销输出，但不能顺便释放遥控域。
+         * 遥控权只能由 SBUS 的 CH11 安全交还或明确的失联/故障路径释放；
+         * 否则 ROS 下一帧零速即可重新占用，导致 owner=ROS2 而交还计数未增加。
+         * 急停在进入此函数之前已由 SetEmergency 独立撤销全部域。 */
+        if (owner!=CONTROL_AUTH_NONE && owner!=CONTROL_AUTH_REMOTE)
+            ControlAuthority_ReleaseDomain(domain(m),owner);
     }
     if ((modules&BIT(CHASSIS))!=0U) {
+        ImuRotation_Cancel(&rotation);
         Chassis_RelativeMove_Cancel(); Motor_Stop();
         if ((stopping&BIT(CHASSIS))==0U) stop_tick[VEHICLE_MODULE_CHASSIS]=now;
         stopping|=BIT(CHASSIS); result=ROBOT_ACCEPTED;
@@ -859,6 +958,39 @@ static void fail_operation(OperationRecord *op,RobotResult why,uint32_t now)
     finish(op,ROBOT_OP_FAILED,why,now);
     (void)request_stop(op->modules,op->axes?op->axes:3U,now);
 }
+/* 每轮处理旋转，确认到位后仍监测新姿态，等待新轮速证实停稳。 */
+static void poll_rotation(uint32_t now)
+{
+    OperationRecord *op=active_rotation();
+    if (!op) return;
+    if (now-rotation_heartbeat_ms>IMU_ROTATION_COMMAND_TIMEOUT_MS) {
+        fail_operation(op,ROBOT_STALE_FEEDBACK,now); return;
+    }
+    ImuCan_Feedback feedback;
+    uint32_t generation;
+    if (!rotation_feedback(&feedback,&generation) || generation!=rotation_generation) {
+        fail_operation(op,ROBOT_STALE_FEEDBACK,now); return;
+    }
+    if (!ImuRotation_Update(&rotation,&feedback,now)) {
+        fail_operation(op,ROBOT_IO_ERROR,now); return;
+    }
+    if (rotation.state==IMU_ROTATION_SETTLED) {
+        Motor_Stop();
+        if (!op->deferred) { op->deferred=true; rotation_stop_ms=now; }
+        RobotWheelFeedback wheels;
+        bool stopped=Robot_GetWheelFeedback(&wheels)==ROBOT_OK;
+        for (unsigned i=0;i<4U;++i) if (wheels.valid[i] &&
+            (!after(wheels.sample_tick_ms[i],rotation_stop_ms) || fabsf(wheels.velocity_rad_s[i])>0.05f))
+            stopped=false;
+        if (stopped) {
+            finish(op,ROBOT_OP_SUCCEEDED,ROBOT_OK,now);
+            (void)request_stop(BIT(CHASSIS),3U,now);
+        } else if (now-rotation_stop_ms>2000U) fail_operation(op,ROBOT_IO_ERROR,now);
+        return;
+    }
+    op->deferred=false; /* 若停稳期间被扰动，重新纠偏并重新计算下一次停稳时间。 */
+    Chassis_Differential_Control(0.0f,rotation.omega_rad_s*IMU_ROTATION_MOTOR_SIGN);
+}
 static void poll_operations(uint32_t now)
 {
     for (unsigned i=0;i<ROBOT_OPERATION_HISTORY_SIZE;++i) {
@@ -870,7 +1002,7 @@ static void poll_operations(uint32_t now)
             else if (now-op->started>ROBOT_OPERATION_TIMEOUT_MS) finish(op,ROBOT_OP_FAILED,ROBOT_IO_ERROR,now);
             continue;
         }
-        if (now-op->started>ROBOT_OPERATION_TIMEOUT_MS && !(op->kind==OP_AUX && op->command==LIFT_COMMAND_VELOCITY)) {
+        if (op->kind!=OP_IMU_ROTATE && now-op->started>ROBOT_OPERATION_TIMEOUT_MS && !(op->kind==OP_AUX && op->command==LIFT_COMMAND_VELOCITY)) {
             fail_operation(op,ROBOT_IO_ERROR,now); continue;
         }
         if (op->kind==OP_SCAN) {
@@ -912,9 +1044,14 @@ static void poll_operations(uint32_t now)
             if (s.command_result!=RS485_OK) { fail_operation(op,bus_result(s.command_result),now); continue; }
             bool done=false;
             if (op->command==LIFT_COMMAND_HOME) done=s.home_valid && s.homed && s.position_valid && s.motion_valid && !s.moving;
-            else if (op->command!=LIFT_COMMAND_VELOCITY)
-                done=s.position_valid && s.motion_valid && !s.moving && s.position_pulse==op->target &&
+            else if (op->command==LIFT_COMMAND_SPEED_CONFIG)
+                done=true; /* 驱动器写入、读回及掉电保存均已由驱动确认。 */
+            else {
+                /* 只放宽到位判据；命令仍按真实行程校验，并等待新鲜停稳反馈。 */
+                int64_t error=(int64_t)s.position_pulse-op->target;
+                done=s.position_valid && s.motion_valid && !s.moving && error>=-8 && error<=8 &&
                     after(s.position_ms,s.command_completed_ms) && after(s.motion_ms,s.command_completed_ms);
+            }
             if (done) { finish(op,ROBOT_OP_SUCCEEDED,ROBOT_OK,now); aux_leases[slot].live=false; }
         }
     }
@@ -922,10 +1059,17 @@ static void poll_operations(uint32_t now)
 void Robot_Task(uint32_t now)
 {
     if (!initialized) return;
+    /* 在通用租约失效路径前记录定角任务的心跳失败原因，再执行既有域级安全停车。 */
+    OperationRecord *rot=active_rotation();
+    if (rot && now-rotation_heartbeat_ms>IMU_ROTATION_COMMAND_TIMEOUT_MS)
+        fail_operation(rot,ROBOT_STALE_FEEDBACK,now);
     (void)ControlAuthority_Update(now); RobotSafety_Update(now);
     if (Robot_IsModuleEnabled(VEHICLE_MODULE_RS485)) RS485_Bus_Task(&axis_bus,now);
     if (Robot_IsModuleEnabled(VEHICLE_MODULE_SCAN)) ScanMotor_Task(&scan,now);
-    if (Robot_IsModuleEnabled(VEHICLE_MODULE_AUX_AXES)) for (unsigned i=0;i<2U;++i) LiftMotor_Task(&aux[i],now);
+    if (Robot_IsModuleEnabled(VEHICLE_MODULE_AUX_AXES)) {
+        RS485_Bus_Task(&aux_bus,now);
+        for (unsigned i=0;i<2U;++i) LiftMotor_Task(&aux[i],now);
+    }
     if (Robot_IsModuleEnabled(VEHICLE_MODULE_SERVO)) (void)Servo_Control_Task();
     poll_stops(now);
     RobotStatus status; (void)Robot_GetStatus(&status);
@@ -959,21 +1103,12 @@ void Robot_Task(uint32_t now)
         for (unsigned i=0;i<2U;++i) {
             IntentLease *l=&aux_leases[i]; if (!l->live) continue;
             bool lost=ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_AUX_AXES)!=owner_for(l->source,VEHICLE_MODULE_AUX_AXES);
-            bool expired=l->stream && now-l->intent_tick>ROBOT_INTENT_TIMEOUT_MS;
             LiftMotor_Status s={0}; (void)LiftMotor_GetStatus(&aux[i],now,&s);
-            /* 同设备另一轴的Stop会清除它自己的motion_valid，不能连带杀掉本轴。 */
-            if (lost || expired || !s.position_valid || !s.motion_valid || !s.limit_valid)
+            /* 每个站号单独用自己的反馈决定是否停车。 */
+            if (lost || !s.position_valid || !s.motion_valid)
                 (void)request_stop(BIT(AUX_AXES),(uint8_t)(1U<<i),now);
         }
     }
-    /* 连续辅助速度必须每周期检查真实位置与行程，不能只在收命令时检查一次。 */
-    for (unsigned i=0;i<ROBOT_OPERATION_HISTORY_SIZE;++i) {
-        OperationRecord *op=&history[i];
-        if (!running(op) || op->kind!=OP_AUX || op->command!=LIFT_COMMAND_VELOCITY) continue;
-        unsigned id=op->axes==1U ? 1U : 2U; LiftMotor_Status s={0};
-        (void)LiftMotor_GetStatus(&aux[id-1U],now,&s);
-        if (!s.position_valid || !s.motion_valid || !s.limit_valid || !velocity_margin(id,op->target,&s,now))
-            fail_operation(op,ROBOT_STALE_FEEDBACK,now);
-    }
+    poll_rotation(now);
     poll_operations(now);
 }

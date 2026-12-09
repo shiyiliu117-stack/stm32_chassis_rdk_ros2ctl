@@ -20,15 +20,27 @@ fi
 "$compiler" "${flags[@]}" User/communication/ros2/ros2_protocol.c tests/test_ros2_protocol.c -o "$test_output/protocol"
 "$test_output/protocol"
 python3 tests/test_user_layout.py
-# 只链接纯软件解析器做协议回归，不包含HAL或CAN2初始化。
+# 只链接纯软件解析器做协议回归，不包含HAL或CAN3初始化。
 "$compiler" "${flags[@]}" User/drivers/imu/imu_can.c tests/test_imu_can.c -lm -o "$test_output/imu"
 "$test_output/imu"
-# 初始化BSP使用真实实现+独立HAL替身；每个场景新进程，避免静态生命周期互相影响。
-"$compiler" "${flags[@]}" -Itests/imu_stubs User/bsp/bsp_imu_can.c tests/test_bsp_imu_can.c -o "$test_output/imu_bsp"
-for scenario in preconditions lifecycle failures changed init filter0 filter1 filter2 filter3 filter4 filter5 filter6 filter7 global fifo route notification rx_order rx_budget rx_invalid rx_read rx_errors rx_critical; do
+"$compiler" "${flags[@]}" User/control/imu_rotation.c tests/test_imu_rotation.c -lm -o "$test_output/rotation"
+"$test_output/rotation"
+# IMU遥测使用真实小端/CRC组包器；导出fixture供主机C++驱动交叉验证。
+"$compiler" "${flags[@]}" User/communication/ros2/ros2_protocol.c \
+    User/communication/ros2/imu_telemetry.c tests/test_imu_telemetry.c -o "$test_output/imu_telemetry"
+"$test_output/imu_telemetry"
+"$test_output/imu_telemetry" --emit > "$test_output/imu_wire.bin"
+# 服务连接层：真实解析器/服务+队列边界替身，验证时间、预算和故障交错。
+"$compiler" "${flags[@]}" User/drivers/imu/imu_can.c User/app/imu_service.c \
+    tests/test_imu_service.c -lm -o "$test_output/imu_service"
+"$test_output/imu_service"
+# BSP使用真实实现+独立HAL替身；每个场景新进程，避免静态生命周期互相影响。
+"$compiler" "${flags[@]}" -Itests/imu_stubs User/bsp/bsp_imu_can.c \
+    User/drivers/imu/imu_can.c User/app/imu_service.c tests/test_bsp_imu_can.c -lm -o "$test_output/imu_bsp"
+for scenario in preconditions lifecycle failures changed init filter0 filter1 filter2 filter3 filter4 filter5 filter6 filter7 global fifo route notification rx_order rx_budget rx_invalid rx_read rx_errors rx_critical rx_service startup_empty startup_residuals startup_activate startup_read startup_oversize startup_irq_fault; do
     "$test_output/imu_bsp" "$scenario"
 done
-printf 'IMU FDCAN2 lifecycle/RX: 23 HAL-mock scenarios PASS (no hardware, IRQ disabled)\n'
+printf 'IMU FDCAN3 lifecycle/RX: 30 HAL-mock scenarios PASS (no hardware; startup/IRQ enabled in mock)\n'
 python3 tests/test_imu_rx_wiring.py
 python3 tests/test_bridge_timebase_wiring.py
 "$compiler" "${flags[@]}" -Itests/probe_stubs -ICore/Inc \

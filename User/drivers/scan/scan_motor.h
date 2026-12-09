@@ -15,7 +15,7 @@ extern "C" {
 /** decel_ms必须为0，非零明确返回UNSUPPORTED；不改变源项目固定0ms减速策略。 */
 typedef struct { uint16_t start_speed_rpm, run_speed_rpm, accel_ms, decel_ms; } ScanMotor_Profile;
 typedef struct {
-    uint8_t node_id;             /**< 默认1；本实现保留地址2给MD2202，禁止scan使用2。 */
+    uint8_t node_id;             /**< 默认1；为兼容现有配置，本实现不接受地址2。 */
     uint32_t timeout_ms, poll_ms, stale_ms, home_timeout_ms;
     uint8_t home_input;
     bool home_active_high, home_reverse;

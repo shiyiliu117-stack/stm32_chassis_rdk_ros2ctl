@@ -117,6 +117,72 @@ int main(void)
     assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_ROS2_CHASSIS);
     assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_PROBE)==CONTROL_AUTH_NONE);
     assert(remote_chassis_return_count==0U && chassis_stops==0U && probe_stops>0U);
+    /* 已确认交还后关机：ROS底盘/探头均不得被停止或全局锁住。 */
+    setup(); settle(1000U); frame(20U,2000U); returned();
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_CHASSIS,CONTROL_AUTH_ROS2_CHASSIS,now_ms));
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_PROBE,CONTROL_AUTH_ROS2_PROBE,now_ms));
+    chassis_stops=probe_stops=0U;
+    Remote_HandleSignalLoss(8U,now_ms);
+    assert(!RobotSafety_IsAlarmActive());
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_ROS2_CHASSIS);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_PROBE)==CONTROL_AUTH_ROS2_PROBE);
+    assert(chassis_stops==0U && probe_stops==0U);
+    assert(!sbus_remote_online && sbus_rearm_required && sbus_lost_remote_domains==0U);
+    assert(remote_chassis_return_count==1U);
+    assert(SBUS_thoroughfare[4]==1500U && sbus_last_valid_channels[4]==1500U);
+    Remote_HandleSignalLoss(8U,now_ms); /* 周期failsafe也不能再次锁定ROS。 */
+    assert(!RobotSafety_IsAlarmActive());
+    /* 重新开机必须先回中，不能把旧CH5动作重放；回中后可以再次接管。 */
+    sbus_remote_online=1U; SBUS_thoroughfare[4]=2000U;
+    for(unsigned i=0;i<10;++i) Remote_UpdateRearmState();
+    assert(sbus_rearm_required);
+    neutral();
+    for(unsigned i=0;i<SBUS_REARM_NEUTRAL_FRAMES-1U;++i) Remote_UpdateRearmState();
+    assert(sbus_rearm_required);
+    Remote_UpdateRearmState(); assert(!sbus_rearm_required);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_ROS2_CHASSIS);
+    SBUS_thoroughfare[0]=2000U; assert(MC6RE_IsChassisTakeoverRequested());
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_CHASSIS,CONTROL_AUTH_REMOTE,now_ms));
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_REMOTE);
+
+    /* 只占用探头时失联只停探头，不能导致ROS底盘全局故障。 */
+    setup(); ControlAuthority_ReleaseAllDomains(CONTROL_AUTH_REMOTE);
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_CHASSIS,CONTROL_AUTH_ROS2_CHASSIS,now_ms));
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_PROBE,CONTROL_AUTH_REMOTE,now_ms));
+    Remote_HandleSignalLoss(0U,now_ms);
+    assert(!RobotSafety_IsAlarmActive() && chassis_stops==0U && probe_stops==1U);
+    assert(sbus_lost_remote_domains==2U);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_ROS2_CHASSIS);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_PROBE)==CONTROL_AUTH_NONE);
+
+    /* 未交还时失联仍停车锁定，不增加交还计数。 */
+    setup(); Remote_HandleSignalLoss(0U,now_ms);
+    assert(RobotSafety_IsAlarmActive() && chassis_stops==1U);
+    assert(RobotSafety_GetFaultCode()==ROBOT_FAULT_REMOTE_TIMEOUT);
+    assert(remote_chassis_return_count==0U);
+
+    /* 已有电机故障不能被遥控器离线或重启回中清除。 */
+    setup(); ControlAuthority_ReleaseAllDomains(CONTROL_AUTH_REMOTE);
+    RobotSafety_ReportFault(ROBOT_FAULT_MOTOR_FAULT,1U,now_ms);
+    Remote_HandleSignalLoss(0U,now_ms);
+    assert(RobotSafety_GetFaultCode()==ROBOT_FAULT_MOTOR_FAULT);
+    sbus_remote_online=1U; clear_fault_result=ROBOT_OK; neutral();
+    for(unsigned i=0;i<10;++i) Remote_UpdateRearmState();
+    assert(sbus_rearm_required && RobotSafety_IsAlarmActive());
+
+    /* 连续坏帧与超时使用相同域隔离规则，拒绝路径也不能绕开CH11。 */
+    setup(); settle(1000U); frame(20U,2000U); returned();
+    assert(ControlAuthority_TryAcquireDomain(CONTROL_DOMAIN_CHASSIS,CONTROL_AUTH_ROS2_CHASSIS,now_ms));
+    chassis_stops=0U;
+    Remote_HandleSignalFault(ROBOT_FAULT_REMOTE_INVALID_FRAME,SBUS_INVALID_FRAME_LIMIT,now_ms);
+    assert(!RobotSafety_IsAlarmActive() && chassis_stops==0U && !sbus_remote_online);
+    assert(ControlAuthority_GetDomainOwner(CONTROL_DOMAIN_CHASSIS)==CONTROL_AUTH_ROS2_CHASSIS);
+    assert(remote_chassis_return_count==1U);
+    setup(); Remote_HandleSignalFault(ROBOT_FAULT_REMOTE_INVALID_FRAME,SBUS_INVALID_FRAME_LIMIT,now_ms);
+    assert(RobotSafety_IsAlarmActive() && chassis_stops==1U);
+    assert(RobotSafety_GetFaultCode()==ROBOT_FAULT_REMOTE_INVALID_FRAME);
+    assert(remote_chassis_return_count==0U);
+
     puts("SBUS CH11 edge / neutral hold / failed-edge consumption / loss / wrap / domain isolation PASS");
     return 0;
 }
