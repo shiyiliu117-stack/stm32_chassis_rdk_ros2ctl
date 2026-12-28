@@ -235,7 +235,15 @@ static void test_no_fake_completion(void)
     scan.status.command_result=RS485_OK;scan.status.command_completed_ms=now_ms;scan.status.busy=false;
     Robot_Task(now_ms);RobotOperation op;
     assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_RUNNING);
-    scan.status.position_pulse=200;scan.status.reached=true;
+    scan.status.position_pulse=258;scan.status.reached=true;
+    for (int sample=0;sample<3;++sample) {
+        now_ms++;samples();Robot_Task(now_ms);
+        assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_RUNNING);
+    }
+    scan.status.position_pulse=201;
+    now_ms++;samples();scan.status.status_valid=false;poll_operations(now_ms);
+    assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_RUNNING);
+    now_ms++;samples();Robot_Task(now_ms);
     Robot_Task(now_ms);assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_RUNNING);
     now_ms++;samples();Robot_Task(now_ms);
     assert(Robot_GetOperation(c.source,c.request_id,&op)==ROBOT_OK && op.state==ROBOT_OP_SUCCEEDED);
@@ -477,8 +485,50 @@ static void test_imu_rotation_runtime(void)
     assert(operation.state==ROBOT_OP_CANCELLED && rotation.state==IMU_ROTATION_IDLE);
 }
 
+static void test_boot_homing(void)
+{
+    setup(true); calibrate();
+    assert(Robot_StartBootHoming()==ROBOT_UNSUPPORTED);
+    setup(true); chassis_model=configuration.chassis.model=VEHICLE_CHASSIS_FOUR_WHEEL;
+    assert(Robot_StartBootHoming()==ROBOT_NOT_READY);
+    calibrate(); assert(Robot_StartBootHoming()==ROBOT_ACCEPTED);
+    assert(Robot_StartBootHoming()==ROBOT_BUSY);
+    aux[1].status.position_valid=false;
+    Robot_Task(now_ms);
+    assert(boot_phase==BOOT_WAIT && !aux_writes[0] && !aux_writes[1]);
+    ++now_ms; samples(); Robot_Task(now_ms);
+    assert(boot_phase==BOOT_AUX && aux_writes[0]==1 && aux_writes[1]==1 && !scan_writes);
+    assert(aux[0].command.speed_raw==3000U && aux[1].command.speed_raw==3000U);
+    RobotCommandContext c=ctx(ROBOT_SOURCE_ROS2);
+    assert(Robot_ScanHome(&c)==ROBOT_BUSY);
+    ack_aux(1); aux[1].status.home_valid=aux[1].status.homed=true;
+    ++now_ms; samples(); Robot_Task(now_ms); assert(!scan_writes);
+    ack_aux(0); aux[0].status.home_valid=aux[0].status.homed=true;
+    ++now_ms; samples(); Robot_Task(now_ms);
+    assert(boot_phase==BOOT_SCAN && scan_writes==1 && scan.command.kind==SCAN_COMMAND_HOME);
+    scan.status.command_result=RS485_OK; scan.status.busy=false;
+    scan.status.homed=scan.status.home_valid=true;
+    ++now_ms; samples(); Robot_Task(now_ms);
+    assert(boot_phase==BOOT_DONE && !active && !leases[VEHICLE_MODULE_SCAN].live);
+    assert(Robot_StartBootHoming()==ROBOT_BUSY);
+    for (unsigned failure=0;failure<4;++failure) {
+        setup(true); chassis_model=configuration.chassis.model=VEHICLE_CHASSIS_FOUR_WHEEL;
+        calibrate(); assert(Robot_StartBootHoming()==ROBOT_ACCEPTED);
+        if (failure==0) now_ms+=10001U;
+        Robot_Task(now_ms);
+        if (failure==1) aux[0].status.command_result=RS485_TIMEOUT;
+        if (failure==2) { c=ctx(ROBOT_SOURCE_ROS2); (void)Robot_Stop(&c,BIT(SCAN),false); }
+        if (failure==3) { c=ctx(ROBOT_SOURCE_REMOTE); (void)Robot_Stop(&c,BIT(CHASSIS),true); }
+        ++now_ms; samples(); Robot_Task(now_ms);
+        assert(boot_phase==BOOT_ABORTED && !scan_writes);
+        if (failure) assert(stop_calls[0] && stop_calls[1]);
+        ++now_ms; samples(); Robot_Task(now_ms); assert(!scan_writes);
+    }
+}
+
 int main(void)
 {
+    test_boot_homing();
     test_imu_rotation_runtime();
     test_core();test_fresh_intent_and_heartbeat();test_aux_independent_leases();test_no_fake_completion();test_emergency_and_faults();
     test_home_phase_and_sibling_feedback();test_advance_stop_and_accessory_completion();

@@ -41,6 +41,8 @@ typedef struct {
     VehicleModuleMask modules;
     uint8_t axes; /* bit0/1；辅助轴停止与命令均保持单轴归属。 */
     uint32_t started, sequence;
+    uint32_t confirmed_position_ms, confirmed_status_ms;
+    uint8_t scan_confirmations;
     int32_t target;
     unsigned command;
     bool deferred; /* 失能必须先完成优先停止，再排使能寄存器写。 */
@@ -62,6 +64,11 @@ static ScanMotor scan;
 static LiftMotor aux[2];
 static RobotAxisCalibration calibration[3]; /* scan、升降、推杆。 */
 static bool calibrated[3];
+typedef enum { BOOT_IDLE, BOOT_WAIT, BOOT_AUX, BOOT_SCAN, BOOT_DONE, BOOT_ABORTED } BootPhase;
+static BootPhase boot_phase;
+static uint32_t boot_started;
+static bool boot_running(void)
+{ return boot_phase == BOOT_WAIT || boot_phase == BOOT_AUX || boot_phase == BOOT_SCAN; }
 static OperationRecord history[ROBOT_OPERATION_HISTORY_SIZE];
 static unsigned history_cursor;
 static ImuRotation rotation;
@@ -307,6 +314,7 @@ RobotResult Robot_GetStatus(RobotStatus *out)
 }
 bool Robot_CommandAllowedFor(VehicleModule m, RobotSource source)
 {
+    if (boot_running() && source!=ROBOT_SOURCE_INTERNAL) return false;
     if (!source_valid(source) || domain(m)==CONTROL_DOMAIN_COUNT || !Robot_IsModuleEnabled(m) || locked() ||
         (stopping&VEHICLE_MODULE_BIT(m))!=0U) return false;
     ControlAuthoritySource owner=ControlAuthority_GetDomainOwner(domain(m));
@@ -317,6 +325,7 @@ RobotResult Robot_CanCommand(const RobotCommandContext *c, VehicleModule m)
     RobotResult r=context_check(c,false); if (r!=ROBOT_OK) return r;
     r=module_check(m); if (r!=ROBOT_OK) return r;
     if (domain(m)==CONTROL_DOMAIN_COUNT) return ROBOT_INVALID_ARGUMENT;
+    if (boot_running() && c->source!=ROBOT_SOURCE_INTERNAL) return ROBOT_BUSY;
     if (locked()) return ROBOT_SAFETY_LOCKED;
     if ((stopping&VEHICLE_MODULE_BIT(m))!=0U) return ROBOT_BUSY;
     RobotStatus status; (void)Robot_GetStatus(&status);
@@ -381,7 +390,7 @@ RobotResult Robot_Init(const VehicleConfig *config)
     ImuRotation_Cancel(&rotation);
     uint32_t now=HAL_GetTick();
     ControlAuthority_Init(now); RobotSafety_Init();
-    initialized=true; active=false;
+    initialized=true; active=false; boot_phase=BOOT_IDLE;
     if (Robot_IsModuleEnabled(VEHICLE_MODULE_PROBE)) {
         probe_ready=ProbeLiftMotor_Init();
         if (!probe_ready) init_faults|=BIT(PROBE);
@@ -777,6 +786,13 @@ RobotResult Robot_ServoStop(const RobotCommandContext *c,uint8_t id)
 static RobotResult request_stop(VehicleModuleMask modules,uint8_t axes,uint32_t now)
 {
     RobotResult result=ROBOT_OK;
+    /* 上电回零期间任何停止都撤销整组，不允许余下轴自动接续。 */
+    if (boot_running()) {
+        if (boot_phase==BOOT_AUX) { modules|=BIT(AUX_AXES); axes=3U; }
+        if (boot_phase==BOOT_SCAN) modules|=BIT(SCAN);
+        boot_phase=BOOT_ABORTED;
+        active=false;
+    }
     cancel_records(modules,axes,now);
     for (unsigned i=0;i<VEHICLE_MODULE_COUNT;++i) if ((modules&(1U<<i))!=0U) {
         VehicleModule m=(VehicleModule)i;
@@ -1020,9 +1036,23 @@ static void poll_operations(uint32_t now)
             if (s.command_result!=RS485_OK) { fail_operation(op,bus_result(s.command_result),now); continue; }
             bool done=false;
             switch ((ScanMotor_CommandKind)op->command) {
-            case SCAN_COMMAND_MOVE_ABSOLUTE:
-                done=s.position_valid && s.status_valid && s.running_state==0U && s.reached && s.position_pulse==op->target &&
-                    after(s.position_ms,s.command_completed_ms) && after(s.status_ms,s.command_completed_ms); break;
+            case SCAN_COMMAND_MOVE_ABSOLUTE: {
+                const int64_t error = (int64_t)s.position_pulse - op->target;
+                if (!s.position_valid || !s.status_valid || s.running_state != 0U || !s.reached ||
+                    (s.raw_status & (1UL << 21)) || (s.alarm_valid && s.alarm) ||
+                    error < -30 || error > 30) {
+                    op->scan_confirmations = 0U;
+                    break;
+                }
+                uint32_t position_base = op->scan_confirmations ? op->confirmed_position_ms : s.command_completed_ms;
+                uint32_t status_base = op->scan_confirmations ? op->confirmed_status_ms : s.command_completed_ms;
+                if (after(s.position_ms, position_base) && after(s.status_ms, status_base)) {
+                    op->confirmed_position_ms = s.position_ms;
+                    op->confirmed_status_ms = s.status_ms;
+                    done = ++op->scan_confirmations >= 2U;
+                }
+                break;
+            }
             case SCAN_COMMAND_HOME:
                 done=s.home_valid && s.homed && s.position_valid && s.status_valid && s.running_state==0U; break;
             case SCAN_COMMAND_SET_COUNTER:
@@ -1056,6 +1086,72 @@ static void poll_operations(uint32_t now)
         }
     }
 }
+RobotResult Robot_StartBootHoming(void)
+{
+    if (!initialized) return ROBOT_NOT_READY;
+    if (configuration.chassis.model!=VEHICLE_CHASSIS_FOUR_WHEEL ||
+        !Robot_IsModuleEnabled(VEHICLE_MODULE_AUX_AXES) || !Robot_IsModuleEnabled(VEHICLE_MODULE_SCAN))
+        return ROBOT_UNSUPPORTED;
+    if (boot_phase!=BOOT_IDLE || active || stopping) return ROBOT_BUSY;
+    if (locked()) return ROBOT_SAFETY_LOCKED;
+    if (!calibrated[0] || !calibrated[1] || !calibrated[2] ||
+        !calibration[1].home_limit_verified || !calibration[2].home_limit_verified)
+        return ROBOT_NOT_READY;
+    boot_started=HAL_GetTick();
+    boot_phase=BOOT_WAIT;
+    return ROBOT_ACCEPTED;
+}
+
+static void poll_boot_homing(uint32_t now, const RobotStatus *s)
+{
+    if (!boot_running()) return;
+    if (locked() || s->faulted || stopping || ControlAuthority_GetOwner()!=CONTROL_AUTH_NONE ||
+        configuration.chassis.model!=VEHICLE_CHASSIS_FOUR_WHEEL ||
+        Chassis_Motor_Get_Model()!=VEHICLE_CHASSIS_FOUR_WHEEL) goto abort_boot;
+    if (boot_phase==BOOT_WAIT) {
+        if (now-boot_started >= 10000U) goto abort_boot;
+        VehicleModuleMask required=configuration.required_modules|BIT(CHASSIS)|BIT(AUX_AXES)|BIT(SCAN);
+        if ((s->ready&required)!=required) return;
+        if (!wheels_stationary() || aux[0].status.moving || aux[1].status.moving ||
+            scan.status.running_state!=0U) goto abort_boot;
+        boot_phase=BOOT_AUX;
+        for (uint8_t id=1U;id<=2U;++id) {
+            RobotCommandContext c={ROBOT_SOURCE_INTERNAL,id,now};
+            LiftMotor_Command cmd={LIFT_COMMAND_HOME,0,3000U};
+            if (aux_command(&c,id,&cmd)!=ROBOT_ACCEPTED) goto abort_boot;
+        }
+        return;
+    }
+    if (!wheels_stationary() || !(s->ready&BIT(AUX_AXES))) goto abort_boot;
+    bool waiting=false;
+    for (unsigned i=0;i<2U;++i) {
+        OperationRecord *op=find_record(ROBOT_SOURCE_INTERNAL,i+1U);
+        if (!op) goto abort_boot;
+        if (running(op)) { waiting=true; continue; }
+        LiftMotor_Status a={0};
+        (void)LiftMotor_GetStatus(&aux[i],now,&a);
+        if (op->public.state!=ROBOT_OP_SUCCEEDED || !a.home_valid || !a.homed ||
+            !a.motion_valid || a.moving || !a.position_valid) goto abort_boot;
+    }
+    if (waiting) return;
+    if (boot_phase==BOOT_AUX) {
+        RobotCommandContext c={ROBOT_SOURCE_INTERNAL,3U,now};
+        if (Robot_ScanHome(&c)!=ROBOT_ACCEPTED) goto abort_boot;
+        boot_phase=BOOT_SCAN;
+        return;
+    }
+    OperationRecord *op=find_record(ROBOT_SOURCE_INTERNAL,3U);
+    if (!op) goto abort_boot;
+    if (running(op)) return;
+    if (op->public.state!=ROBOT_OP_SUCCEEDED) goto abort_boot;
+    leases[VEHICLE_MODULE_SCAN].live=false;
+    active=false;
+    boot_phase=BOOT_DONE;
+    return;
+abort_boot:
+    (void)request_stop(0U,3U,now);
+}
+
 void Robot_Task(uint32_t now)
 {
     if (!initialized) return;
@@ -1111,4 +1207,5 @@ void Robot_Task(uint32_t now)
     }
     poll_rotation(now);
     poll_operations(now);
+    poll_boot_homing(now,&status);
 }

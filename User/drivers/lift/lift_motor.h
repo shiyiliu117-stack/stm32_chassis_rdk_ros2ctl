@@ -22,7 +22,7 @@ typedef enum {
 typedef struct {
     LiftMotor_CommandKind kind;
     int32_t value;               /**< 绝对/相对位置，单位为驱动器脉冲。 */
-    uint32_t speed_raw;          /**< 位置模式电机角速度，单位 rad/s，0 使用标定默认速度。 */
+    uint32_t speed_raw;          /**< 位置模式为 rad/s，回零和速度设置为 pulse/s，0 使用已配置速度。 */
 } LiftMotor_Command;
 typedef struct {
     RS485_Result command_result, last_poll_result;
@@ -31,7 +31,7 @@ typedef struct {
     bool busy, position_valid, motion_valid, limit_valid, home_valid, homed;
     uint32_t position_ms, motion_ms, limit_ms, home_ms;
     int32_t position_pulse;
-    uint16_t motion_raw, limit_raw; /**< 此驱动未提供经确认的独立限位位，limit_valid 为 false。 */
+    uint16_t motion_raw, limit_raw; /**< limit_raw 为寄存器 252 bit 2 的 L0 状态。 */
     bool moving;
     RS485_Result stop_result;
 } LiftMotor_Status;
@@ -45,7 +45,8 @@ typedef struct {
     uint32_t next_setup_ms;
     uint16_t setup_words[4];
     uint8_t step, setup_step, stop_step;
-    bool configured, setup_pending, home_seen;
+    bool configured, setup_pending, home_seen, home_limit_seen;
+    uint8_t offset_samples;
     bool initialized, command_pending, polling, stop_pending, stop_is_command, home_wait;
 } LiftMotor;
 void LiftMotor_DefaultConfig(LiftMotor_Config *config, uint8_t channel);

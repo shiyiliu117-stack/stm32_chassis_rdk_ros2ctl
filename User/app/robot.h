@@ -187,6 +187,8 @@ RobotResult Robot_ServoStop(const RobotCommandContext *context, uint8_t servo_id
  * 后续实现应拷贝配置或保持静态只读引用，并拒绝活动状态下重配置。
  * 配置不是在线能力报文；需要后续定义串口查询协议。 */
 RobotResult Robot_Init(const VehicleConfig *config);
+/** 四驱上电时在行程标定后仅调用一次；由 Robot_Task 推进，不阻塞通信。 */
+RobotResult Robot_StartBootHoming(void);
 /** @brief 主循环周期调用，推进 IO/操作状态机和超时检查；now_ms 为本机毫秒。禁止阻塞等待轴到位。 */
 void Robot_Task(uint32_t now_ms);
 /** @brief 必需模块就绪且安全条件满足后激活命令入口；不隐式下发非零速度或回零。 */

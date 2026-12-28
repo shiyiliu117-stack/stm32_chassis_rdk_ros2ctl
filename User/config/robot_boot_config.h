@@ -2,7 +2,7 @@
  * @file robot_boot_config.h
  * @brief 唯一的上电装配选择入口：底盘与附件各自配置。
  *
- * 这里只选择装了什么，不启动运动。新增附件必须先完成实际接线/地址确认；
+ * 四驱上电自动回零需要下方三轴行程与两路零限位均确认。新增附件必须先完成实际接线/地址确认；
  * 驱动编译进固件不代表设备在线。修改后重新编译，不支持运行中热切换。
  * 本轮不实现虚拟轴；TIM1/PE13/PE9 给舵机，TB6612 TIM2 可与舵机共存。
  */
@@ -44,7 +44,8 @@
  * 每个装配分别测量安全行程，默认保持未标定。
  * 所以默认不开放定位/回零。测量各轴行程、核对方向与限位后，填写MIN/MAX并
  * 将对应TRAVEL_CONFIRMED改1。查询和停止不受此开关影响。
- * HOME_LIMIT_VERIFIED 确认 YDMTMCA 零端限位配置，不会自动寻零或伪造homed。
+ * HOME_LIMIT_VERIFIED 确认 YDMTMCA 零端限位配置。五项确认全部生效后，
+ * 四驱上电将自动并行回零 M1/M2，然后 DMTP 回零。
  */
 #define ROBOT_BOOT_SCAN_TRAVEL_CONFIRMED 0U
 #define ROBOT_BOOT_SCAN_MIN_PULSE 0

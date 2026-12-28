@@ -139,7 +139,8 @@ RS485_Result LiftMotor_CommandSubmit(LiftMotor *motor, const LiftMotor_Command *
     if (command->kind == LIFT_COMMAND_ENABLE || command->kind == LIFT_COMMAND_VELOCITY)
         return RS485_UNSUPPORTED;
     if ((unsigned)command->kind > LIFT_COMMAND_SPEED_CONFIG || command->speed_raw > 100000U ||
-        (command->kind == LIFT_COMMAND_SPEED_CONFIG &&
+        ((command->kind == LIFT_COMMAND_SPEED_CONFIG ||
+           (command->kind == LIFT_COMMAND_HOME && command->speed_raw != 0U)) &&
          (command->speed_raw < 10U || command->speed_raw > MAX_PPS)))
         return RS485_INVALID_ARGUMENT;
     if (motor->status.busy) return RS485_BUSY;
@@ -167,7 +168,9 @@ RS485_Result LiftMotor_CommandSubmit(LiftMotor *motor, const LiftMotor_Command *
     motor->status.busy = true;
     if (command->kind == LIFT_COMMAND_HOME) {
         motor->status.homed = motor->status.home_valid = false;
-        motor->home_seen = false;
+        motor->home_seen = motor->home_limit_seen = false;
+        motor->offset_samples = 0U;
+        if (!motor->command.speed_raw) motor->command.speed_raw = motor->config.speed_limit_pps;
     }
     return RS485_ACCEPTED;
 }
@@ -181,10 +184,13 @@ static void home_speed_words(uint16_t *words, uint16_t speed)
 static void make_command(LiftMotor *motor)
 {
     RS485_Request *request = &motor->request;
-    if (motor->command.kind == LIFT_COMMAND_SPEED_CONFIG) {
-        bool write = motor->step == 0U;
+    /* HOME: 0/1 写入并核对本次速度，2 触发，3/4 按需恢复并核对原速度。 */
+    if (motor->command.kind == LIFT_COMMAND_SPEED_CONFIG ||
+        (motor->command.kind == LIFT_COMMAND_HOME && motor->step != 2U)) {
+        bool write = motor->step == 0U || motor->step == 3U;
         prepare(motor, request, write ? 16U : 3U, REG_HOME_SPEED, 4U, RS485_PRIORITY_COMMAND);
-        if (write) home_speed_words(request->words, (uint16_t)motor->command.speed_raw);
+        if (write) home_speed_words(request->words, motor->step == 3U ?
+            motor->config.speed_limit_pps : (uint16_t)motor->command.speed_raw);
         return;
     }
     if (motor->command.kind == LIFT_COMMAND_HOME || motor->step == 1U) {
@@ -285,6 +291,9 @@ static void consume_poll(LiftMotor *motor, uint32_t now)
     if (result == RS485_OK) {
         uint32_t bits = join(request->words);
         memcpy(&status->position_pulse, &bits, sizeof(bits));
+        status->limit_raw = (request->words[2] & 4U) != 0U;
+        status->limit_valid = true;
+        status->limit_ms = request->completed_ms;
         status->motion_raw = (uint16_t)(motion & 255U);
         status->moving = (motion & 0xf00000ffUL) != 0U;
         status->position_valid = status->motion_valid = true;
@@ -295,13 +304,27 @@ static void consume_poll(LiftMotor *motor, uint32_t now)
             (int32_t)(request->started_ms - motor->home_started_ms) >= 0 &&
             fresh(now, request->completed_ms, motor->config.stale_ms)) {
             if ((motion >> 28U) == 1U && (motion & 255U) == 1U) motor->home_seen = true;
-            if (motor->home_seen && !status->moving && status->position_pulse == 0) {
-                status->homed = status->home_valid = true;
+            motor->home_limit_seen |= status->limit_raw != 0U;
+            bool stopped = motor->home_seen && !status->moving;
+            /* M2 零端退让仅接受本轮见过 L0 后连续三次停稳在 -20，保留真实坐标。 */
+            if (stopped && motor->config.channel == 2U && motor->home_limit_seen &&
+                status->position_pulse == -20) ++motor->offset_samples;
+            else motor->offset_samples = 0U;
+            if (stopped && (status->position_pulse == 0 || motor->offset_samples >= 3U)) {
                 status->home_ms = request->completed_ms;
-                done(motor, RS485_OK, request->completed_ms);
+                if (motor->command.speed_raw != motor->config.speed_limit_pps) {
+                    motor->home_wait = false;
+                    motor->command_pending = true;
+                    motor->step = 3U;
+                } else {
+                    status->homed = status->home_valid = true;
+                    done(motor, RS485_OK, request->completed_ms);
+                }
             }
         }
     } else if (result != RS485_CANCELLED) {
+        motor->offset_samples = 0U;
+        status->limit_valid = false;
         status->position_valid = status->motion_valid = status->home_valid = status->homed = false;
     }
     motor->polling = false;
@@ -368,10 +391,29 @@ void LiftMotor_Task(LiftMotor *motor, uint32_t now)
             return;
         }
         if (motor->command.kind == LIFT_COMMAND_HOME) {
-            motor->home_wait = true;
-            motor->command_pending = false;
-            motor->home_started_ms = completed;
-            motor->last_poll_ms = now - 20U;
+            if (motor->step == 2U) {
+                motor->home_wait = true;
+                motor->command_pending = false;
+                motor->home_started_ms = completed;
+                motor->last_poll_ms = now - 20U;
+            } else {
+                if (motor->step == 1U || motor->step == 4U) {
+                    uint16_t expected[4];
+                    home_speed_words(expected, motor->step == 4U ?
+                        motor->config.speed_limit_pps : (uint16_t)motor->command.speed_raw);
+                    if (memcmp(request->words, expected, sizeof(expected)) != 0) {
+                        restore_speed(motor, now);
+                        done(motor, RS485_PROTOCOL_ERROR, completed);
+                        begin_stop(motor, now, false);
+                        return;
+                    }
+                }
+                if (motor->step == 4U) {
+                    motor->status.homed = motor->status.home_valid = true;
+                    done(motor, RS485_OK, completed);
+                    motor->last_poll_ms = now - motor->config.poll_ms;
+                } else ++motor->step;
+            }
         } else if (++motor->step == 2U) {
             if (motor->command.kind == LIFT_COMMAND_SPEED_CONFIG) {
                 uint16_t speed = (uint16_t)motor->command.speed_raw;
@@ -418,6 +460,7 @@ RS485_Result LiftMotor_GetStatus(const LiftMotor *motor, uint32_t now, LiftMotor
     *status = motor->status;
     if (!fresh(now, status->position_ms, motor->config.stale_ms)) status->position_valid = false;
     if (!fresh(now, status->motion_ms, motor->config.stale_ms)) status->motion_valid = false;
+    if (!fresh(now, status->limit_ms, motor->config.stale_ms)) status->limit_valid = false;
     if (!status->position_valid || !status->motion_valid) status->home_valid = false;
     return RS485_OK;
 }

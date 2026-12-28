@@ -154,7 +154,7 @@ int main(void)
   power(1);
   HAL_Delay(1000);    // 等待四个 DM2325 底盘电机上电自检通过
 
-  /* 附件初始化统一交给 Robot；这里不自动回零，不输出舵机默认角度。 */
+  /* 附件初始化统一交给 Robot；初始化本身不运动，标定后再申请四驱上电回零。 */
 
   /* 初始化微秒级延时函数，当前系统主频按 480 MHz 传入。 */
   delay_init(480);
@@ -182,6 +182,10 @@ int main(void)
     Error_Handler();
   }
   Sbus_Remote_Init();
+#ifdef ROBOT_BUILD_DUCT
+  /* 未标定时仍保留查询与停止；回零申请不重试。 */
+  (void)Robot_StartBootHoming();
+#endif
   /* 可选反馈：不等待IMU首帧；失败由服务锁存诊断，不阻止底盘启动。 */
   if (ROBOT_BOOT_IMU_ENABLED != 0U) {
     (void)ImuService_Start();
